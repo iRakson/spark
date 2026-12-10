@@ -24,7 +24,7 @@ import org.apache.spark.sql.{Row, SaveMode}
 import org.apache.spark.sql.catalyst.catalog.{BucketSpec, CatalogTable, CatalogTablePartition}
 import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
 import org.apache.spark.sql.catalyst.catalog.ExternalCatalogUtils._
-import org.apache.spark.sql.catalyst.expressions.{Attribute, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, SortOrder}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.util.CaseInsensitiveMap
@@ -32,6 +32,7 @@ import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.command._
+import org.apache.spark.sql.execution.datasources.cadence.{CadenceHooks, CadenceWriteOp, CadenceWriteTarget}
 import org.apache.spark.sql.internal.SQLConf.PartitionOverwriteMode
 import org.apache.spark.sql.util.SchemaUtils
 
@@ -183,6 +184,21 @@ case class InsertIntoHadoopFsRelationCommand(
         qualifiedOutputPath
       }
 
+      // POC classification of the write for Cadence's table-level incremental merge (design
+      // section 7.1): appends always merge safely; a full-table overwrite always replaces
+      // safely; anything touching only some partitions can't be merged or replaced correctly
+      // without partition-granular statistics, so it is left to CadenceHooks to invalidate.
+      val cadenceWriteOp = if (mode == SaveMode.Overwrite) {
+        if (dynamicPartitionOverwrite || staticPartitions.nonEmpty) {
+          CadenceWriteOp.OverwritePartial
+        } else {
+          CadenceWriteOp.OverwriteTable
+        }
+      } else {
+        CadenceWriteOp.Append
+      }
+      val dataColumns = outputColumns.filterNot(AttributeSet(partitionColumns).contains)
+
       val updatedPartitionPaths =
         FileFormatWriter.write(
           sparkSession = sparkSession,
@@ -194,7 +210,11 @@ case class InsertIntoHadoopFsRelationCommand(
           hadoopConf = hadoopConf,
           partitionColumns = partitionColumns,
           bucketSpec = bucketSpec,
-          statsTrackers = Seq(basicWriteJobStatsTracker(hadoopConf)),
+          // Static partition values are part of the rows here (DataSourceAnalysis projects
+          // them in), so the writer reports every partition column through newPartition.
+          statsTrackers = writeJobStatsTrackers(sparkSession, hadoopConf,
+            catalogTable.map(CadenceWriteTarget(_, cadenceWriteOp)), dataColumns,
+            partitionColumns),
           options = options,
           numStaticPartitionCols = staticPartitions.size,
           beforeSetupJob = () => {
@@ -223,7 +243,7 @@ case class InsertIntoHadoopFsRelationCommand(
       sparkSession.sharedState.cacheManager.recacheByPath(sparkSession, outputPath, fs)
 
       if (catalogTable.nonEmpty) {
-        CommandUtils.updateTableStats(sparkSession, catalogTable.get)
+        CadenceHooks.updateTableStatsAfterWrite(sparkSession, catalogTable.get)
       }
 
     } else {
