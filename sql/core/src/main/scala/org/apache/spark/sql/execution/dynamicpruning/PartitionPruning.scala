@@ -26,7 +26,9 @@ import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.connector.read.SupportsRuntimeV2Filtering
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
-import org.apache.spark.sql.execution.datasources.v2.ExtractV2Scan
+import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2ScanRelation, ExtractV2Scan}
+import org.apache.spark.util.ArrayImplicits._
+
 /**
  * Dynamic partition pruning optimization is performed based on the type and
  * selectivity of the join operation. During query optimization, we insert a
@@ -110,8 +112,11 @@ object PartitionPruning extends Rule[LogicalPlan] with PredicateHelper with Join
       "since there are no usage for multiple broadcasting keys at the moment.")
     val indices = Seq(joinKeys.indexOf(filteringKeys.head))
     // A side with a UDF that needs extraction may only reuse the join's broadcast, as a standalone
-    // DPP subquery would fail on the UDF.
-    lazy val hasBenefit = !needsUDFExtraction(filteringPlan, filteringKeys) && pruningHasBenefit(
+    // DPP subquery would fail on the UDF. File-level attributes prune only as well as the data is
+    // clustered on them, so the benefit estimate (which assumes partition pruning) does not apply:
+    // only reuse a broadcast for them.
+    lazy val hasBenefit = !needsUDFExtraction(filteringPlan, filteringKeys) &&
+      !isFileLevelKey(pruningKey, partScan) && pruningHasBenefit(
       pruningKey, partScan, filteringKeys.head, filteringPlan)
     if (reuseEnabled || hasBenefit) {
       // insert a DynamicPruning wrapper to identify the subquery during query planning
@@ -141,6 +146,19 @@ object PartitionPruning extends Rule[LogicalPlan] with PredicateHelper with Join
       case e => PythonUDF.isScalarPythonUDF(e)
     })
   }
+
+  /**
+   * Whether the pruning key only references attributes that a v2 scan can filter by file metadata
+   * rather than by partition values (see `SupportsRuntimeV2Filtering.fileLevelFilterAttributes`).
+   */
+  private def isFileLevelKey(pruningKey: Expression, partScan: LogicalPlan): Boolean =
+    partScan match {
+      case r @ DataSourceV2ScanRelation(_, scan: SupportsRuntimeV2Filtering, _, _, _, _) =>
+        val fileLevelAttrs = V2ExpressionUtils.resolveRefs[Attribute](
+          scan.fileLevelFilterAttributes.toImmutableArraySeq, r)
+        fileLevelAttrs.nonEmpty && pruningKey.references.subsetOf(AttributeSet(fileLevelAttrs))
+      case _ => false
+    }
 
   /**
    * Given an estimated filtering ratio we assume the partition pruning has benefit if
