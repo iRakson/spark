@@ -26,7 +26,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, NamedRelation}
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide, JoinSelectionHelper, NormalizeFloatingNumbers}
+import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide, EagerAggregation, JoinSelectionHelper, NormalizeFloatingNumbers}
 import org.apache.spark.sql.catalyst.planning._
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -35,7 +35,7 @@ import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.{SparkStrategy => Strategy}
-import org.apache.spark.sql.execution.aggregate.AggUtils
+import org.apache.spark.sql.execution.aggregate.{AggUtils, HashAggregateExec, ObjectHashAggregateExec, SortAggregateExec}
 import org.apache.spark.sql.execution.columnar.{InMemoryRelation, InMemoryTableScanExec}
 import org.apache.spark.sql.execution.command._
 import org.apache.spark.sql.execution.datasources.{LogicalRelation, WriteFiles, WriteFilesExec}
@@ -610,11 +610,28 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
 
         val aggregateOperator =
           if (functionsWithDistinct.isEmpty) {
-            AggUtils.planAggregateWithoutDistinct(
+            val planned = AggUtils.planAggregateWithoutDistinct(
               normalizedGroupingExpressions,
               aggExpressions,
               resultExpressions,
               planLater(child))
+            // An eager aggregate below a join is shuffled by the join keys alone (a subset of
+            // its grouping columns), so the join can use the same shuffle.
+            plan.getTagValue(EagerAggregation.JOIN_KEYS) match {
+              case Some(keys) if keys.nonEmpty && keys.forall(k =>
+                  normalizedGroupingExpressions.exists(_.exprId == k.exprId)) =>
+                planned.map {
+                  case h: HashAggregateExec if h.requiredChildDistributionExpressions.isDefined =>
+                    h.copy(requiredChildDistributionExpressions = Some(keys))
+                  case o: ObjectHashAggregateExec
+                      if o.requiredChildDistributionExpressions.isDefined =>
+                    o.copy(requiredChildDistributionExpressions = Some(keys))
+                  case s: SortAggregateExec if s.requiredChildDistributionExpressions.isDefined =>
+                    s.copy(requiredChildDistributionExpressions = Some(keys))
+                  case other => other
+                }
+              case _ => planned
+            }
           } else {
             // functionsWithDistinct is guaranteed to be non-empty. Even though it may contain
             // more than one DISTINCT aggregate function, all of those functions will have the

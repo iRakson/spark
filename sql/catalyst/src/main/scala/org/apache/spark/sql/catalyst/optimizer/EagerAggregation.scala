@@ -21,9 +21,11 @@ import scala.collection.mutable
 
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate._
+import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Join, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.trees.TreePattern.{AGGREGATE, JOIN}
 import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
 import org.apache.spark.sql.internal.SQLConf
@@ -62,6 +64,13 @@ import org.apache.spark.sql.types.{DataType, DoubleType, FloatType, NumericType}
  * and a pushed aggregate would add one.
  */
 object EagerAggregation extends Rule[LogicalPlan] with PredicateHelper with JoinSelectionHelper {
+
+  /**
+   * Set on a pushed partial aggregate: the grouping columns that are the equi-join keys of the
+   * join above it. The planner shuffles the aggregate's input by these columns only, instead of
+   * by all grouping columns, so the join above needs no second shuffle of the same rows.
+   */
+  val JOIN_KEYS: TreeNodeTag[Seq[Attribute]] = TreeNodeTag[Seq[Attribute]]("eagerAggJoinKeys")
 
   override def apply(plan: LogicalPlan): LogicalPlan = {
     if (!conf.getConf(SQLConf.EAGER_AGGREGATION_ENABLED)) {
@@ -175,6 +184,17 @@ object EagerAggregation extends Rule[LogicalPlan] with PredicateHelper with Join
     }
     val partialResults = rewrites.values.flatMap(_._1).toSeq
     val partial = Aggregate(keys, keys ++ partialResults, s)
+    // The equi-join keys on this side, when they are plain columns and not all of the keys.
+    join match {
+      case ExtractEquiJoinKeys(_, leftKeys, rightKeys, _, _, _, _, _) =>
+        val sideKeys = if (s eq join.left) leftKeys else rightKeys
+        val sideAttrs = sideKeys.collect { case a: Attribute if keySet.contains(a) => a }.distinct
+        if (sideAttrs.nonEmpty && sideAttrs.size == sideKeys.distinct.size &&
+            sideAttrs.size < keys.size) {
+          partial.setTagValue(JOIN_KEYS, sideAttrs)
+        }
+      case _ =>
+    }
 
     // The gate: estimated rows of the partial aggregate against its input.
     val inputRows = s.stats.rowCount

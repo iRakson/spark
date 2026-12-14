@@ -126,6 +126,30 @@ class EagerAggregationEndToEndSuite extends QueryTest with SharedSparkSession {
     check(s"SELECT d.g, count(DISTINCT f.x) $join GROUP BY d.g", expectPushed = false)
   }
 
+  test("the pushed aggregate and the join above it share one shuffle") {
+    val query = "SELECT d.g, f.k2, sum(f.x) FROM ea_fact f JOIN ea_dim d ON f.k = d.k " +
+      "GROUP BY d.g, f.k2"
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.EAGER_AGGREGATION_MIN_INPUT_ROWS.key -> "0") {
+      val expected = withSQLConf(SQLConf.EAGER_AGGREGATION_ENABLED.key -> "false") {
+        sql(query).collect().toSeq
+      }
+      withSQLConf(SQLConf.EAGER_AGGREGATION_ENABLED.key -> "true") {
+        val df = sql(query)
+        assert(pushedAggregates(df.queryExecution.optimizedPlan) == 1)
+        checkAnswer(df, expected)
+        // one shuffle per join side and one for the final aggregate: the partial aggregate,
+        // grouped by (k, k2), is shuffled by the join key k alone
+        val shuffles = df.queryExecution.executedPlan.collect {
+          case e: org.apache.spark.sql.execution.exchange.ShuffleExchangeExec => e
+        }
+        assert(shuffles.size == 3, df.queryExecution.executedPlan)
+      }
+    }
+  }
+
   test("not applied below a join whose other side is broadcast") {
     check(s"SELECT d.g, sum(f.x) $join GROUP BY d.g", expectPushed = false,
       skipBroadcastJoins = true)
