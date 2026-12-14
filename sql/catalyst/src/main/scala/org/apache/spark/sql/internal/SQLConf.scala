@@ -803,11 +803,12 @@ object SQLConf {
 
   val CTE_REUSE_AGGREGATED_JOINS =
     buildConf("spark.sql.optimizer.cteReuse.aggregatedJoins.enabled")
-      .doc("When true, a deterministic CTE that is referenced more than once and aggregates the " +
-        "result of a join is not inlined: it is computed once and its result is reused by every " +
-        "reference, with the references' filters combined and pushed into it. Inlined copies are " +
-        "optimized separately, so filters and join reordering can make them differ and lose " +
-        "exchange reuse, which computes the join once per reference.")
+      .doc("When true, a deterministic CTE that aggregates the result of a join, and that has " +
+        "both a reference that is filtered and one that is not, is not inlined: it is computed " +
+        "once and its result is reused by every reference. Inlined copies of such a CTE differ " +
+        "by the filter, so they are optimized differently and cannot reuse each other's " +
+        "exchanges, which computes the join once per reference. CTEs whose references are all " +
+        "filtered, or all unfiltered, are inlined as usual.")
       .version("4.1.2")
       .booleanConf
       .createWithDefault(false)

@@ -46,7 +46,7 @@ class CTEReuseAggregatedJoinsSuite extends QueryTest with SharedSparkSession
 
   // a CTE that is not inlined is planned as a repartition shared by its references
   private def sharedCte(plan: LogicalPlan): Boolean = plan.collectFirst {
-    case r: RepartitionByExpression if r.partitionExpressions.isEmpty => r
+    case r: RepartitionByExpression => r
   }.isDefined
 
   private def factScans(df: DataFrame): Int = {
@@ -81,6 +81,21 @@ class CTEReuseAggregatedJoinsSuite extends QueryTest with SharedSparkSession
         """WITH s AS (SELECT k, sum(v) AS total FROM fact GROUP BY k)
           |SELECT * FROM s a JOIN s b ON a.k = b.k + 1""".stripMargin)
       assert(!sharedCte(noJoin.queryExecution.optimizedPlan))
+      // q4-like: every reference reads its own slice, so a shared result saves nothing
+      val allFiltered = sql(
+        """WITH s AS (
+          |  SELECT f.k, d.g, sum(f.v) AS total FROM fact f JOIN dim d ON f.k = d.k
+          |  GROUP BY f.k, d.g)
+          |SELECT * FROM s a JOIN s b ON a.k = b.k WHERE a.g = 1 AND b.g = 2""".stripMargin)
+      assert(!sharedCte(allFiltered.queryExecution.optimizedPlan))
+      // q1-like: no reference is filtered, so the inlined copies are equal and reuse exchanges
+      val noneFiltered = sql(
+        """WITH s AS (
+          |  SELECT f.k, d.g, sum(f.v) AS total FROM fact f JOIN dim d ON f.k = d.k
+          |  GROUP BY f.k, d.g)
+          |SELECT * FROM s a WHERE a.total > (SELECT avg(total) FROM s b WHERE a.g = b.g)
+          |""".stripMargin)
+      assert(!sharedCte(noneFiltered.queryExecution.optimizedPlan))
       val once = sql(
         """WITH s AS (SELECT f.k, sum(f.v) AS total FROM fact f JOIN dim d ON f.k = d.k
           |GROUP BY f.k) SELECT * FROM s""".stripMargin)

@@ -20,9 +20,9 @@ package org.apache.spark.sql.catalyst.optimizer
 import scala.collection.mutable
 
 import org.apache.spark.sql.catalyst.analysis.DeduplicateRelations
-import org.apache.spark.sql.catalyst.expressions.{Alias, OuterReference, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Expression, IsNotNull, OuterReference, PredicateHelper, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.Inner
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, CTERelationDef, CTERelationRef, Join, JoinHint, LogicalPlan, Project, Subquery, UnionLoop, WithCTE}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, CTERelationDef, CTERelationRef, Filter, Join, JoinHint, LogicalPlan, Project, Subquery, UnionLoop, WithCTE}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{CTE, PLAN_EXPRESSION}
 import org.apache.spark.sql.internal.SQLConf
@@ -43,14 +43,30 @@ import org.apache.spark.sql.internal.SQLConf
  */
 case class InlineCTE(
     alwaysInline: Boolean = false,
-    keepDanglingRelations: Boolean = false) extends Rule[LogicalPlan] {
+    keepDanglingRelations: Boolean = false) extends Rule[LogicalPlan] with PredicateHelper {
+
+  // CTEs of the plan being rewritten that have both a filtered and an unfiltered reference; see
+  // reuseAggregatedJoin. Per thread: one rule instance serves concurrent queries of a session.
+  private val partlyFilteredCTEs = new ThreadLocal[Set[Long]] {
+    override def initialValue(): Set[Long] = Set.empty
+  }
 
   override def apply(plan: LogicalPlan): LogicalPlan = {
     if (!plan.isInstanceOf[Subquery] && plan.containsPattern(CTE)) {
-      val cteMap = mutable.SortedMap.empty[Long, CTEReferenceInfo]
-      buildCTEMap(plan, cteMap)
-      cleanCTEMap(cteMap)
-      inlineCTE(plan, cteMap)
+      partlyFilteredCTEs.set(
+        if (!alwaysInline && conf.getConf(SQLConf.CTE_REUSE_AGGREGATED_JOINS)) {
+          findPartlyFilteredCTEs(plan)
+        } else {
+          Set.empty
+        })
+      try {
+        val cteMap = mutable.SortedMap.empty[Long, CTEReferenceInfo]
+        buildCTEMap(plan, cteMap)
+        cleanCTEMap(cteMap)
+        inlineCTE(plan, cteMap)
+      } finally {
+        partlyFilteredCTEs.remove()
+      }
     } else {
       plan
     }
@@ -67,12 +83,66 @@ case class InlineCTE(
   }
 
   // An expensive CTE - an aggregate over a join - is computed once for all its references with
-  // spark.sql.optimizer.cteReuse.aggregatedJoins.enabled (see the conf).
+  // spark.sql.optimizer.cteReuse.aggregatedJoins.enabled (see the conf), when one reference reads
+  // all of it and another filters it.
   private def reuseAggregatedJoin(cteDef: CTERelationDef): Boolean =
-    conf.getConf(SQLConf.CTE_REUSE_AGGREGATED_JOINS) && cteDef.child.exists {
+    partlyFilteredCTEs.get.contains(cteDef.id) && cteDef.child.exists {
       case a: Aggregate => a.child.exists(_.isInstanceOf[Join])
       case _ => false
     }
+
+  /**
+   * The CTEs with at least one reference that some predicate filters, and at least one that no
+   * predicate filters. Only these gain from being computed once:
+   *  - the unfiltered reference needs the whole result anyway, so the others come for free, while
+   *    their inlined copies would differ from it by the filter and could not reuse its exchanges;
+   *  - if every reference is filtered, each inlined copy computes only its own slice (TPC-DS q4:
+   *    one sales channel and year per reference), which a shared result can only match;
+   *  - if no reference is filtered, the inlined copies are identical and reuse exchanges already.
+   *
+   * A reference counts as filtered when a deterministic conjunct of a filter or join condition,
+   * other than IsNotNull and without subqueries or outer references, reads only that reference's
+   * output. This runs before predicate pushdown, so the conjunct may sit anywhere above the
+   * reference. Conjuncts inside the CTE's own definition do not count: the first reference shares
+   * the definition's attributes. A predicate on an alias of the reference's columns is not
+   * recognized.
+   */
+  private def findPartlyFilteredCTEs(plan: LogicalPlan): Set[Long] = {
+    val refs = mutable.ArrayBuffer.empty[CTERelationRef]
+    // each conjunct with the CTE definitions it is inside of
+    val conjuncts = mutable.ArrayBuffer.empty[(Expression, Set[Long])]
+    def visit(p: LogicalPlan, defs: Set[Long]): Unit = {
+      val inside = p match {
+        case d: CTERelationDef => defs + d.id
+        case _ => defs
+      }
+      p match {
+        case r: CTERelationRef => refs += r
+        case f: Filter =>
+          conjuncts ++= splitConjunctivePredicates(f.condition).map(_ -> inside)
+        case j: Join =>
+          conjuncts ++= j.condition.toSeq.flatMap(splitConjunctivePredicates).map(_ -> inside)
+        case _ =>
+      }
+      p.expressions.foreach(_.foreach {
+        case s: SubqueryExpression => visit(s.plan, inside)
+        case _ =>
+      })
+      p.children.foreach(visit(_, inside))
+    }
+    visit(plan, Set.empty)
+    val filters = conjuncts.filter { case (c, _) =>
+      c.deterministic && !c.isInstanceOf[IsNotNull] && c.references.nonEmpty &&
+        !SubqueryExpression.hasSubquery(c) && !c.exists(_.isInstanceOf[OuterReference])
+    }.toSeq
+    refs.groupBy(_.cteId).collect {
+      case (id, rs) if rs.map { r =>
+          filters.exists { case (c, defs) =>
+            !defs.contains(id) && c.references.subsetOf(r.outputSet)
+          }
+        }.distinct.size == 2 => id
+    }.toSet
+  }
 
   /**
    * Accumulates all the CTEs from a plan into a special map.
