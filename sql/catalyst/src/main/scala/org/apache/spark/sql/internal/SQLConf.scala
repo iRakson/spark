@@ -4266,6 +4266,15 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val CBO_NDV_SAMPLING_SCALING_IGNORE_IS_NOT_NULL =
+    buildConf("spark.sql.cbo.ndvSamplingScaling.ignoreIsNotNull")
+      .doc("With spark.sql.cbo.ndvSamplingScaling.enabled, a column referenced by a filter only " +
+        "through IsNotNull is scaled as an independent column. Spark infers IsNotNull on every " +
+        "join key, so otherwise join keys always fall back to linear NDV scaling.")
+      .version("4.1.2")
+      .booleanConf
+      .createWithDefault(true)
+
   val CBO_DPP_SELECTIVITY_ENABLED =
     buildConf("spark.sql.cbo.dppSelectivity.enabled")
       .doc("Estimate a dynamic partition pruning filter's selectivity as the build key's " +
@@ -8544,6 +8553,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def cboAggColumnGroupNdvEnabled: Boolean = getConf(SQLConf.CBO_AGG_COLUMN_GROUP_NDV_ENABLED)
 
   def cboNdvSamplingScalingEnabled: Boolean = getConf(SQLConf.CBO_NDV_SAMPLING_SCALING_ENABLED)
+
+  def cboNdvSamplingScalingIgnoreIsNotNull: Boolean =
+    getConf(SQLConf.CBO_NDV_SAMPLING_SCALING_IGNORE_IS_NOT_NULL)
 
   def cboDppSelectivityEnabled: Boolean = getConf(SQLConf.CBO_DPP_SELECTIVITY_ENABLED)
 

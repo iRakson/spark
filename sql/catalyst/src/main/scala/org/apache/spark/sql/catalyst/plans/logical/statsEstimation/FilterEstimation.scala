@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUti
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 
-case class FilterEstimation(plan: Filter) extends Logging {
+case class FilterEstimation(plan: Filter) extends Logging with PredicateHelper {
 
   private val childStats = plan.child.stats
 
@@ -59,7 +59,7 @@ case class FilterEstimation(plan: Filter) extends Logging {
       AttributeMap[ColumnStat](Nil)
     } else {
       colStatsMap.outputColumnStats(rowsBeforeFilter = childRowCount,
-        rowsAfterFilter = filteredRowCount, filtered = plan.condition.references)
+        rowsAfterFilter = filteredRowCount, filtered = filteredColumns)
     }
     val sizeByOutputAttrs = getOutputSize(plan.output, filteredRowCount, newColStats)
     val sizeByChildScaling = if (childRowCount > 0 && filteredRowCount > 0) {
@@ -75,6 +75,22 @@ case class FilterEstimation(plan: Filter) extends Logging {
     Some(childStats.copy(sizeInBytes = filteredSizeInBytes, rowCount = Some(filteredRowCount),
       attributeStats = newColStats))
   }
+
+  /**
+   * The columns whose distinct values the filter selects on. A column referenced only by
+   * `IsNotNull` is not one of them: removing nulls keeps every non-null value, so its NDV scales
+   * like an independent column's. Spark infers `IsNotNull` on every join key, so without this
+   * no join key would ever be scaled as independent.
+   */
+  private def filteredColumns: AttributeSet =
+    if (!SQLConf.get.cboNdvSamplingScalingIgnoreIsNotNull) {
+      plan.condition.references
+    } else {
+      AttributeSet(splitConjunctivePredicates(plan.condition).filter {
+        case IsNotNull(_: Attribute) => false
+        case _ => true
+      }.flatMap(_.references))
+    }
 
   /**
    * Returns a percentage of rows meeting a condition in Filter node.

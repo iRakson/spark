@@ -1025,6 +1025,31 @@ class FilterEstimationSuite extends StatsEstimationTestBase with PlanTest {
     }
   }
 
+  test("a column referenced only by IsNotNull scales its NDV as an independent column") {
+    def stat(ndv: Int, max: Int): ColumnStat = ColumnStat(distinctCount = Some(ndv),
+      min = Some(1), max = Some(max), nullCount = Some(0), avgLen = Some(4), maxLen = Some(4))
+    // Fact: 100k rows; the join key has 1,000 values (100 rows each), the filtered column 10.
+    val (key, qty) = (attr("f_key"), attr("f_qty"))
+    val fact = StatsTestPlan(Seq(key, qty), 100000,
+      AttributeMap(Seq(key -> stat(1000, 1000), qty -> stat(10, 10))))
+    // qty <= 2 keeps 1/9 of the rows (range estimate); isnotnull(f_key) is what Spark infers for
+    // a join key.
+    val cond = And(IsNotNull(key), LessThanOrEqual(qty, Literal(2)))
+    withSQLConf(SQLConf.CBO_NDV_SAMPLING_SCALING_ENABLED.key -> "true") {
+      val stats = Filter(cond, fact).stats
+      assert(stats.rowCount.contains(11112))
+      // About 11 rows left per key: every key survives (linear scaling would say 112).
+      assert(stats.attributeStats(key).distinctCount.contains(1000))
+    }
+    withSQLConf(SQLConf.CBO_NDV_SAMPLING_SCALING_ENABLED.key -> "false") {
+      assert(Filter(cond, fact).stats.attributeStats(key).distinctCount.contains(112))
+    }
+    withSQLConf(SQLConf.CBO_NDV_SAMPLING_SCALING_ENABLED.key -> "true",
+        SQLConf.CBO_NDV_SAMPLING_SCALING_IGNORE_IS_NOT_NULL.key -> "false") {
+      assert(Filter(cond, fact).stats.attributeStats(key).distinctCount.contains(112))
+    }
+  }
+
   private def childStatsTestPlan(
       outList: Seq[Attribute],
       tableRowCount: BigInt,
