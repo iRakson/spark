@@ -101,6 +101,7 @@ class CadencePlanRulesTPCDSSuite extends QueryTest with TPCDSBase {
 
   test("all queries plan and run with both rules; report the plans they change") {
     val report = new PrintWriter(new File("target/cadence-plan-rules-report.txt"))
+    // scalastyle:off println
     report.println(Seq("query", "deferChangesPlan", "cteChangesPlan", "scansOff", "scansCte",
       "reusedOff", "reusedCte").mkString("\t"))
     try {
@@ -120,5 +121,6 @@ class CadencePlanRulesTPCDSSuite extends QueryTest with TPCDSBase {
     } finally {
       report.close()
     }
+    // scalastyle:on println
   }
 }
