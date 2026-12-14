@@ -25,8 +25,9 @@ import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Join, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{AGGREGATE, JOIN}
+import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.NumericType
+import org.apache.spark.sql.types.{DataType, DoubleType, FloatType, NumericType}
 
 /**
  * Eager aggregation: pushes a partial aggregate below an inner join, when statistics say it
@@ -119,8 +120,14 @@ object EagerAggregation extends Rule[LogicalPlan] with PredicateHelper with Join
     }
   }
 
+  /** Whether values of `dataType` that fall in one group are always the same value. */
+  private def groupsIdenticalValues(dataType: DataType): Boolean =
+    UnsafeRowUtils.isBinaryStable(dataType) &&
+      !dataType.existsRecursively(t => t == FloatType || t == DoubleType)
+
   private def pushBelowJoin(agg: Aggregate): Option[Aggregate] = {
-    if (agg.groupingExpressions.isEmpty ||
+    // A streaming aggregate keeps state: splitting it in two is a different, unsupported query.
+    if (agg.isStreaming || agg.groupingExpressions.isEmpty ||
         !agg.groupingExpressions.forall(_.isInstanceOf[Attribute])) {
       return None
     }
@@ -130,7 +137,8 @@ object EagerAggregation extends Rule[LogicalPlan] with PredicateHelper with Join
         (Some(list.map(_.toAttribute)), j)
       case _ => return None
     }
-    if (join.joinType != Inner || join.condition.isEmpty) return None
+    // The partial aggregate changes how many rows the condition is evaluated on.
+    if (join.joinType != Inner || !join.condition.exists(_.deterministic)) return None
 
     val aggregates = agg.aggregateExpressions.flatMap(_.collect {
       case ae: AggregateExpression => ae
@@ -155,6 +163,11 @@ object EagerAggregation extends Rule[LogicalPlan] with PredicateHelper with Join
       join.condition.get.references.filter(s.outputSet.contains)
     val keys = s.output.filter(keySet.contains)
     if (keys.isEmpty) return None
+    // Grouping merges values that are equal but not identical (0.0 and -0.0, strings under a
+    // case-insensitive collation) and keeps one of them. The join condition could tell them
+    // apart, e.g. through a cast to string, and then match a different number of rows.
+    val conditionKeys = join.condition.get.references.filter(s.outputSet.contains)
+    if (conditionKeys.exists(a => !groupsIdenticalValues(a.dataType))) return None
 
     val rewrites = mutable.LinkedHashMap[Expression, (Seq[Alias], Expression)]()
     aggregates.foreach { ae =>
