@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.optimizer
 import scala.collection.mutable
 
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeSet, Expression, ExpressionSet, PredicateHelper}
+import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeSet, EqualTo, Expression, ExpressionSet, IsNotNull, PredicateHelper}
 import org.apache.spark.sql.catalyst.plans.{Inner, InnerLike, JoinType}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -33,7 +33,7 @@ import org.apache.spark.sql.internal.SQLConf
  * We may have several join reorder algorithms in the future. This class is the entry of these
  * algorithms, and chooses which one to use.
  */
-object CostBasedJoinReorder extends Rule[LogicalPlan] with PredicateHelper {
+object CostBasedJoinReorder extends Rule[LogicalPlan] with PredicateHelper with Logging {
 
   def apply(plan: LogicalPlan): LogicalPlan = {
     if (!conf.cboEnabled || !conf.joinReorderEnabled) {
@@ -62,12 +62,101 @@ object CostBasedJoinReorder extends Rule[LogicalPlan] with PredicateHelper {
       // We also need to check if costs of all items can be evaluated.
       if (items.size > 2 && items.size <= conf.joinReorderDPThreshold && conditions.nonEmpty &&
           items.forall(_.stats.rowCount.isDefined)) {
-        JoinReorderDP.search(conf, items, conditions, output)
+        val lookups =
+          if (conf.getConf(SQLConf.JOIN_REORDER_DEFER_LOOKUP_JOINS)) lookupItems(items, conditions)
+          else Map.empty[LogicalPlan, Seq[Expression]]
+        if (lookups.nonEmpty) {
+          reorderDeferringLookups(items, conditions, output, lookups)
+        } else {
+          JoinReorderDP.search(conf, items, conditions, output)
+        }
       } else {
         plan
       }
     // Set consecutive join nodes ordered.
     replaceWithOrderedJoin(result)
+  }
+
+  /**
+   * Lookup items: relations that cannot reduce the rows they are joined with. Such an item has no
+   * filter other than IsNotNull, and is joined to exactly one other, non-lookup item only by
+   * equalities on a column that is (nearly) unique in it, so every row on the other side matches
+   * at most one of its rows. Typically a dimension that only supplies attributes (e.g. `item` for
+   * `i_item_desc`). Joining it early does not remove rows but widens them, which can push a join
+   * input over the broadcast threshold. Returns each lookup item with its join conditions.
+   */
+  private def lookupItems(
+      items: Seq[LogicalPlan],
+      conditions: ExpressionSet): Map[LogicalPlan, Seq[Expression]] = {
+    val minKeyRatio = conf.getConf(SQLConf.JOIN_REORDER_LOOKUP_MIN_KEY_RATIO)
+    def unfiltered(p: LogicalPlan): Boolean = p match {
+      case Project(projectList, child) => projectList.forall(_.deterministic) && unfiltered(child)
+      case Filter(cond, child) =>
+        splitConjunctivePredicates(cond).forall(_.isInstanceOf[IsNotNull]) && unfiltered(child)
+      case _: LeafNode => true
+      case _ => false
+    }
+    def uniqueKey(item: LogicalPlan, key: Expression): Boolean = key match {
+      case a: Attribute =>
+        val stats = item.stats
+        (stats.rowCount, stats.attributeStats.get(a).flatMap(_.distinctCount)) match {
+          case (Some(rows), Some(ndv)) =>
+            rows > 0 && BigDecimal(ndv) >= BigDecimal(rows) * minKeyRatio
+          case _ => false
+        }
+      case _ => false
+    }
+    val candidates = items.flatMap { item =>
+      val conds = conditions.toSeq.filter(_.references.intersect(item.outputSet).nonEmpty)
+      val others = items.filter { o =>
+        (o ne item) && conds.exists(_.references.intersect(o.outputSet).nonEmpty)
+      }
+      others match {
+        case Seq(other) if conds.nonEmpty && unfiltered(item) && conds.forall {
+            case EqualTo(l, r) if l.references.subsetOf(item.outputSet) =>
+              r.references.subsetOf(other.outputSet) && uniqueKey(item, l)
+            case EqualTo(l, r) if r.references.subsetOf(item.outputSet) =>
+              l.references.subsetOf(other.outputSet) && uniqueKey(item, r)
+            case _ => false
+          } => Some(item -> (conds, other))
+        case _ => None
+      }
+    }.toMap
+    // A lookup joined to another lookup stays in the reordered core, so that removing the lookups
+    // keeps the core connected.
+    candidates.collect {
+      case (item, (conds, other)) if !candidates.contains(other) => item -> conds
+    }
+  }
+
+  /**
+   * Reorders the non-lookup items with the DP search and joins the lookup items on top, in their
+   * original order, so the joins that can remove rows run on narrow rows.
+   */
+  private def reorderDeferringLookups(
+      items: Seq[LogicalPlan],
+      conditions: ExpressionSet,
+      output: Seq[Attribute],
+      lookups: Map[LogicalPlan, Seq[Expression]]): LogicalPlan = {
+    val core = items.filterNot(lookups.contains)
+    val lookupConds = ExpressionSet(lookups.values.flatten)
+    val coreConds = ExpressionSet(conditions.filterNot(lookupConds.contains))
+    if (core.size < 2 || coreConds.isEmpty) {
+      return JoinReorderDP.search(conf, items, conditions, output)
+    }
+    val needed = AttributeSet(output) ++ AttributeSet(lookupConds.flatMap(_.references))
+    val coreOutput = core.flatMap(_.output).filter(needed.contains)
+    val corePlan =
+      if (core.size == 2) {
+        Join(core.head, core(1), Inner, coreConds.reduceOption(And), JoinHint.NONE)
+      } else {
+        JoinReorderDP.search(conf, core, coreConds, coreOutput)
+      }
+    val joined = items.filter(lookups.contains).foldLeft(corePlan) { (plan, lookup) =>
+      Join(plan, lookup, Inner, lookups(lookup).reduceOption(And), JoinHint.NONE)
+    }
+    logDebug(s"Join reorder deferred ${lookups.size} lookup join(s) above ${core.size} items")
+    if (joined.output == output) joined else Project(output, joined)
   }
 
   /**

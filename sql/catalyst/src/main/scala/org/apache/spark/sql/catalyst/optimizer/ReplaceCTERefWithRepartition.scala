@@ -21,7 +21,7 @@ import scala.collection.mutable
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.analysis.DeduplicateRelations
-import org.apache.spark.sql.catalyst.expressions.{Alias, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap, DynamicPruningSubquery, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -74,8 +74,8 @@ object ReplaceCTERefWithRepartition extends Rule[LogicalPlan] {
       if (ref.outputSet == cteDefPlan.outputSet) {
         cteDefPlan
       } else {
-        val ctePlan = DeduplicateRelations(
-          Join(cteDefPlan, cteDefPlan, Inner, None, JoinHint(None, None))).children(1)
+        val ctePlan = remapDynamicPruningBuildKeys(cteDefPlan, DeduplicateRelations(
+          Join(cteDefPlan, cteDefPlan, Inner, None, JoinHint(None, None))).children(1))
         val projectList = ref.output.zip(ctePlan.output).map { case (tgtAttr, srcAttr) =>
           Alias(srcAttr, tgtAttr.name)(exprId = tgtAttr.exprId)
         }
@@ -91,5 +91,31 @@ object ReplaceCTERefWithRepartition extends Rule[LogicalPlan] {
         }
 
     case _ => plan
+  }
+
+  /**
+   * DeduplicateRelations gives the copy of a CTE definition new attributes, including inside the
+   * build query of a dynamic pruning filter, but not in that filter's build keys, which refer to
+   * the build query's output. Points the build keys of each copied filter at the copied build
+   * query's output.
+   */
+  private def remapDynamicPruningBuildKeys(
+      original: LogicalPlan,
+      copy: LogicalPlan): LogicalPlan = {
+    val originals = original.collectWithSubqueries {
+      case p => p.expressions.flatMap(_.collect { case d: DynamicPruningSubquery => d.exprId -> d })
+    }.flatten.toMap
+    if (originals.isEmpty) {
+      copy
+    } else {
+      copy.transformAllExpressionsWithSubqueries {
+        case d: DynamicPruningSubquery if originals.contains(d.exprId) =>
+          val orig = originals(d.exprId)
+          val mapping = AttributeMap(orig.buildQuery.output.zip(d.buildQuery.output))
+          d.copy(buildKeys = orig.buildKeys.map(_.transform {
+            case a: Attribute => mapping.getOrElse(a, a)
+          }))
+      }
+    }
   }
 }

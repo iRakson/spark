@@ -801,6 +801,17 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val CTE_REUSE_AGGREGATED_JOINS =
+    buildConf("spark.sql.optimizer.cteReuse.aggregatedJoins.enabled")
+      .doc("When true, a deterministic CTE that is referenced more than once and aggregates the " +
+        "result of a join is not inlined: it is computed once and its result is reused by every " +
+        "reference, with the references' filters combined and pushed into it. Inlined copies are " +
+        "optimized separately, so filters and join reordering can make them differ and lose " +
+        "exchange reuse, which computes the join once per reference.")
+      .version("4.1.2")
+      .booleanConf
+      .createWithDefault(false)
+
   val RUNTIME_FILTER_STACK_ON_FILE_LEVEL_DPP =
     buildConf("spark.sql.optimizer.runtimeFilter.stackOnFileLevelDpp.enabled")
       .doc("When true, a dynamic pruning filter on a key that the data source can only use at " +
@@ -4406,6 +4417,26 @@ object SQLConf {
       .doubleConf
       .checkValue(weight => weight >= 0 && weight <= 1, "The weight value must be in [0, 1].")
       .createWithDefault(0.7)
+
+  val JOIN_REORDER_DEFER_LOOKUP_JOINS =
+    buildConf("spark.sql.cbo.joinReorder.deferLookupJoins.enabled")
+      .doc("When true, cost-based join reordering leaves out lookup relations - relations " +
+        "without filters (other than IsNotNull) that are joined to one other relation on a " +
+        "column that is nearly unique in them - and joins them on top of the reordered joins. " +
+        "Such joins cannot remove rows, but joining them early widens the rows of every join " +
+        "below, which can turn a broadcast join into a sort-merge join.")
+      .version("4.1.2")
+      .booleanConf
+      .createWithDefault(false)
+
+  val JOIN_REORDER_LOOKUP_MIN_KEY_RATIO =
+    buildConf("spark.sql.cbo.joinReorder.deferLookupJoins.minKeyRatio")
+      .doc("A lookup relation's join column must have at least this many distinct values per " +
+        "row (from statistics) to count as unique.")
+      .version("4.1.2")
+      .doubleConf
+      .checkValue(r => r > 0 && r <= 1, "The ratio must be in (0, 1].")
+      .createWithDefault(0.9)
 
   val JOIN_REORDER_DP_STAR_FILTER =
     buildConf("spark.sql.cbo.joinReorder.dp.star.filter")

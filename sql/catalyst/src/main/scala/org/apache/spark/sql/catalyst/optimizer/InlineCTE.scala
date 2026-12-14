@@ -22,9 +22,10 @@ import scala.collection.mutable
 import org.apache.spark.sql.catalyst.analysis.DeduplicateRelations
 import org.apache.spark.sql.catalyst.expressions.{Alias, OuterReference, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.Inner
-import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationRef, Join, JoinHint, LogicalPlan, Project, Subquery, UnionLoop, WithCTE}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, CTERelationDef, CTERelationRef, Join, JoinHint, LogicalPlan, Project, Subquery, UnionLoop, WithCTE}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{CTE, PLAN_EXPRESSION}
+import org.apache.spark.sql.internal.SQLConf
 
 /**
  * Inlines CTE definitions into corresponding references if either of the conditions satisfies:
@@ -61,9 +62,17 @@ case class InlineCTE(
     // 1) It is fine to inline a CTE if it references another CTE that is non-deterministic;
     // 2) Any `CTERelationRef` that contains `OuterReference` would have been inlined first.
     refCount == 1 ||
-      cteDef.deterministic ||
+      (cteDef.deterministic && !reuseAggregatedJoin(cteDef)) ||
       cteDef.child.exists(_.expressions.exists(_.isInstanceOf[OuterReference]))
   }
+
+  // An expensive CTE - an aggregate over a join - is computed once for all its references with
+  // spark.sql.optimizer.cteReuse.aggregatedJoins.enabled (see the conf).
+  private def reuseAggregatedJoin(cteDef: CTERelationDef): Boolean =
+    conf.getConf(SQLConf.CTE_REUSE_AGGREGATED_JOINS) && cteDef.child.exists {
+      case a: Aggregate => a.child.exists(_.isInstanceOf[Join])
+      case _ => false
+    }
 
   /**
    * Accumulates all the CTEs from a plan into a special map.
