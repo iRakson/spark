@@ -21,11 +21,12 @@ import scala.collection.mutable
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.analysis.DeduplicateRelations
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap, DynamicPruningSubquery, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap, DynamicPruningSubquery, Expression, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{CTE, PLAN_EXPRESSION}
+import org.apache.spark.sql.internal.SQLConf
 
 /**
  * Replaces CTE references that have not been previously inlined with [[Repartition]] operations
@@ -48,6 +49,27 @@ object ReplaceCTERefWithRepartition extends Rule[LogicalPlan] {
     case _ => false
   }
 
+  /**
+   * The keys to partition a shared CTE result by. With
+   * spark.sql.optimizer.cteReuse.aggregatedJoins.enabled, a result that ends in an aggregate is
+   * partitioned by the aggregate's grouping columns: the aggregate's own shuffle already
+   * partitions it that way, so the planner drops the added shuffle and the references reuse the
+   * aggregate's shuffle. Otherwise no keys: a round-robin shuffle of the whole result.
+   */
+  private def sharedPartitionKeys(plan: LogicalPlan): Seq[Expression] = {
+    def groupingKeys(p: LogicalPlan): Seq[Expression] = p match {
+      case a: Aggregate if a.groupingExpressions.nonEmpty &&
+          a.groupingExpressions.forall(e => e.isInstanceOf[Attribute] &&
+            a.outputSet.contains(e.asInstanceOf[Attribute])) =>
+        a.groupingExpressions
+      case Project(list, child) =>
+        val keys = groupingKeys(child)
+        if (keys.forall(k => list.exists(_.semanticEquals(k)))) keys else Nil
+      case _ => Nil
+    }
+    if (conf.getConf(SQLConf.CTE_REUSE_AGGREGATED_JOINS)) groupingKeys(plan) else Nil
+  }
+
   private def replaceWithRepartition(
       plan: LogicalPlan,
       cteMap: mutable.HashMap[Long, LogicalPlan]): LogicalPlan = plan match {
@@ -60,7 +82,7 @@ object ReplaceCTERefWithRepartition extends Rule[LogicalPlan] {
             // scalar subquery, we do not need to add an extra repartition shuffle.
             inlined
           } else {
-            RepartitionByExpression(Seq.empty, inlined, None)
+            RepartitionByExpression(sharedPartitionKeys(inlined), inlined, None)
           }
         cteMap.put(cteDef.id, withRepartition)
       }
