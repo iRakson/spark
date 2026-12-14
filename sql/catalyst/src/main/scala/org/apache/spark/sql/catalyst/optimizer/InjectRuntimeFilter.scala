@@ -58,7 +58,27 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
     if (filterCreationSidePlan.stats.sizeInBytes > conf.runtimeFilterCreationSideThreshold) {
       return filterApplicationSidePlan
     }
-    val rowCount = filterCreationSidePlan.stats.rowCount
+    val ndvGating = conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_NDV_GATING_ENABLED)
+    val creationKeys = if (ndvGating) {
+      distinctCount(filterCreationSideKey, filterCreationSidePlan)
+    } else {
+      None
+    }
+    if (ndvGating) {
+      val applicationKeys = distinctCount(filterApplicationSideKey, filterApplicationSidePlan)
+      val maxRatio = conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_NDV_GATING_MAX_RATIO)
+      if (creationKeys.isDefined && applicationKeys.isDefined && applicationKeys.get > 0 &&
+          BigDecimal(creationKeys.get) > BigDecimal(applicationKeys.get) * maxRatio) {
+        // Most application side keys also occur on the creation side: the filter would keep
+        // nearly every row.
+        logInfo(s"Runtime bloom filter on $filterApplicationSideKey not injected: " +
+          s"${creationKeys.get} distinct creation side keys vs ${applicationKeys.get} on the " +
+          "application side")
+        return filterApplicationSidePlan
+      }
+    }
+    // Size the filter by the creation side's distinct keys when known: rows repeat keys.
+    val rowCount = (filterCreationSidePlan.stats.rowCount ++ creationKeys).reduceOption(_ min _)
     val bloomFilterAgg =
       if (rowCount.isDefined && rowCount.get.longValue > 0L) {
         new BloomFilterAggregate(new XxHash64(Seq(filterCreationSideKey)), rowCount.get.longValue)
@@ -79,6 +99,12 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
     val filter = BloomFilterMightContain(bloomFilterSubquery,
       new XxHash64(Seq(filterApplicationSideKey)))
     Filter(filter, filterApplicationSidePlan)
+  }
+
+  /** The estimated number of distinct values of `key` in `plan`'s output, from statistics. */
+  private def distinctCount(key: Expression, plan: LogicalPlan): Option[BigInt] = key match {
+    case a: Attribute => plan.stats.attributeStats.get(a).flatMap(_.distinctCount)
+    case _ => None
   }
 
   /**

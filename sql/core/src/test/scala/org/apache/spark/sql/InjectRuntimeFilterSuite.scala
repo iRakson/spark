@@ -648,4 +648,33 @@ class InjectRuntimeFilterSuite extends SharedSparkSession
         "Missing or unexpected reused ReusedSubqueryExec in the plan")
     }
   }
+
+  test("Runtime bloom filter join: gate on the distinct join keys of both sides") {
+    withTable("ndv_fact", "ndv_dim") {
+      spark.range(2000).selectExpr("cast(id % 100 as int) as k", "cast(id as int) as v")
+        .write.saveAsTable("ndv_fact")
+      spark.range(100).selectExpr("cast(id as int) as k", "cast(id % 10 as int) as f")
+        .write.saveAsTable("ndv_dim")
+      sql("ANALYZE TABLE ndv_fact COMPUTE STATISTICS FOR ALL COLUMNS")
+      sql("ANALYZE TABLE ndv_dim COMPUTE STATISTICS FOR ALL COLUMNS")
+      val join = "select * from ndv_fact join ndv_dim on ndv_fact.k = ndv_dim.k"
+      // 10 of the fact side's 100 keys, and 90 of them
+      val selective = s"$join where ndv_dim.f = 1"
+      val unselective = s"$join where ndv_dim.f < 9"
+      withSQLConf(SQLConf.CBO_ENABLED.key -> "true",
+        SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "1000",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+        assertRewroteWithBloomFilter(selective)
+        assertRewroteWithBloomFilter(unselective)
+        withSQLConf(SQLConf.RUNTIME_BLOOM_FILTER_NDV_GATING_ENABLED.key -> "true") {
+          assertRewroteWithBloomFilter(selective)
+          assertDidNotRewriteWithBloomFilter(unselective)
+          // without statistics on the keys there is nothing to gate on
+          withSQLConf(SQLConf.CBO_ENABLED.key -> "false") {
+            assertRewroteWithBloomFilter(unselective)
+          }
+        }
+      }
+    }
+  }
 }

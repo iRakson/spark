@@ -248,6 +248,9 @@ abstract class Optimizer(catalogManager: CatalogManager)
     // before this rule breaks it into per-Union-branch joins.
     Batch("Push Down Join Through Union", Once,
       PushDownJoinThroughUnion(conf)),
+    // After join reordering: the decision needs the final join order and its statistics.
+    Batch("Eager Aggregation", Once,
+      EagerAggregation),
     Batch("Eliminate Sorts", Once,
       EliminateSorts,
       RemoveRedundantSorts),

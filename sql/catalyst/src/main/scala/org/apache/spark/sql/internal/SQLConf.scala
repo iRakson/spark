@@ -750,6 +750,45 @@ object SQLConf {
       .checkValue(threshold => threshold >= 0, "The threshold should be >= 0")
       .createWithDefault(10)
 
+  val EAGER_AGGREGATION_ENABLED =
+    buildConf("spark.sql.optimizer.eagerAggregation.enabled")
+      .doc("When true, an aggregate over an inner join whose aggregate functions (SUM, COUNT, " +
+        "MIN, MAX, AVG, not DISTINCT) read one side of the join is split: a partial aggregate " +
+        "grouped by that side's join keys and grouping columns is pushed below the join, and " +
+        "the original aggregate combines the partial results. Applied only when statistics " +
+        "(CBO) estimate that the partial aggregate reduces its input to at most " +
+        "spark.sql.optimizer.eagerAggregation.maxReductionRatio of its rows, and the input has " +
+        "at least spark.sql.optimizer.eagerAggregation.minInputRows rows.")
+      .version("4.1.2")
+      .booleanConf
+      .createWithDefault(false)
+
+  val EAGER_AGGREGATION_MAX_REDUCTION_RATIO =
+    buildConf("spark.sql.optimizer.eagerAggregation.maxReductionRatio")
+      .doc("See spark.sql.optimizer.eagerAggregation.enabled.")
+      .version("4.1.2")
+      .doubleConf
+      .checkValue(r => r > 0 && r <= 1, "must be in (0, 1]")
+      .createWithDefault(0.5)
+
+  val EAGER_AGGREGATION_MIN_INPUT_ROWS =
+    buildConf("spark.sql.optimizer.eagerAggregation.minInputRows")
+      .doc("See spark.sql.optimizer.eagerAggregation.enabled.")
+      .version("4.1.2")
+      .longConf
+      .checkValue(_ >= 0, "must be non-negative")
+      .createWithDefault(1000000L)
+
+  val EAGER_AGGREGATION_SKIP_BROADCAST_JOINS =
+    buildConf("spark.sql.optimizer.eagerAggregation.skipBroadcastJoins")
+      .doc("When true, eager aggregation is not applied below a join whose other side is " +
+        "small enough to broadcast (by size or by a broadcast hint). Such a join runs in the " +
+        "same stage as the scan and the partial aggregate above it, so pushing an aggregate " +
+        "below it adds a shuffle instead of shrinking one.")
+      .version("4.1.2")
+      .booleanConf
+      .createWithDefault(true)
+
   val RUNTIME_FILTER_IGNORE_BROADCAST_ONLY_DPP =
     buildConf("spark.sql.optimizer.runtimeFilter.ignoreBroadcastOnlyDpp.enabled")
       .doc("When true, a dynamic pruning filter that is only kept for broadcast joins " +
@@ -761,6 +800,26 @@ object SQLConf {
       .version("4.1.2")
       .booleanConf
       .createWithDefault(false)
+
+  val RUNTIME_BLOOM_FILTER_NDV_GATING_ENABLED =
+    buildConf("spark.sql.optimizer.runtimeFilter.ndvGating.enabled")
+      .doc("When true and statistics give the number of distinct join keys on both sides of a " +
+        "join, a runtime bloom filter is injected only if the filter creation side has at most " +
+        "spark.sql.optimizer.runtimeFilter.ndvGating.maxRatio times as many distinct keys as " +
+        "the application side: otherwise nearly every application side row passes the filter, " +
+        "which then only costs time. The bloom filter is also sized by the creation side's " +
+        "distinct keys rather than its rows.")
+      .version("4.1.2")
+      .booleanConf
+      .createWithDefault(false)
+
+  val RUNTIME_BLOOM_FILTER_NDV_GATING_MAX_RATIO =
+    buildConf("spark.sql.optimizer.runtimeFilter.ndvGating.maxRatio")
+      .doc("See spark.sql.optimizer.runtimeFilter.ndvGating.enabled.")
+      .version("4.1.2")
+      .doubleConf
+      .checkValue(r => r > 0 && r <= 1, "must be in (0, 1]")
+      .createWithDefault(0.5)
 
   val RUNTIME_BLOOM_FILTER_ENABLED =
     buildConf("spark.sql.optimizer.runtime.bloomFilter.enabled")
