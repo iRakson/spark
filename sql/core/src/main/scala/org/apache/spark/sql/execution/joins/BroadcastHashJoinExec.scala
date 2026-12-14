@@ -29,6 +29,7 @@ import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.physical.{BroadcastDistribution, Distribution, Partitioning, PartitioningCollection, UnspecifiedDistribution}
 import org.apache.spark.sql.execution.{CodegenSupport, SparkPlan}
+import org.apache.spark.sql.execution.exchange.{BroadcastRelationInfo, ShuffleBackedBroadcast}
 import org.apache.spark.sql.execution.metric.SQLMetrics
 
 /**
@@ -162,7 +163,10 @@ case class BroadcastHashJoinExec private(
         }
       }
     } else {
-      streamedPlan.execute().mapPartitions { streamedIter =>
+      // The tasks of an executor-side broadcast read its shuffle.
+      val streamed = ShuffleBackedBroadcast.withDependency(
+        streamedPlan.execute(), broadcastRelation)
+      streamed.mapPartitions { streamedIter =>
         val hashed = broadcastRelation.value.asReadOnlyCopy()
         TaskContext.get().taskMetrics().incPeakExecutionMemory(hashed.estimatedSize)
         join(streamedIter, hashed, numOutputRows)
@@ -171,7 +175,10 @@ case class BroadcastHashJoinExec private(
   }
 
   override def inputRDDs(): Seq[RDD[InternalRow]] = {
+    // The tasks of an executor-side broadcast read its shuffle.
+    val broadcastRelation = buildPlan.executeBroadcast[HashedRelation]()
     streamedPlan.asInstanceOf[CodegenSupport].inputRDDs()
+      .map(ShuffleBackedBroadcast.withDependency(_, broadcastRelation))
   }
 
   private def multipleOutputForOneInput: Boolean = joinType match {
@@ -179,7 +186,7 @@ case class BroadcastHashJoinExec private(
       // For inner and outer joins, one row from the streamed side may produce multiple result rows,
       // if the build side has duplicated keys. Note that here we wait for the broadcast to be
       // finished, which is a no-op because it's already finished when we wait it in `doProduce`.
-      !buildPlan.executeBroadcast[HashedRelation]().value.keyIsUnique
+      !BroadcastRelationInfo.of(buildPlan.executeBroadcast[HashedRelation]()).keyIsUnique
 
     // Other joins types(semi, anti, existence) can at most produce one result row for one input
     // row from the streamed side.
@@ -198,7 +205,7 @@ case class BroadcastHashJoinExec private(
     // create a name for HashedRelation
     val broadcastRelation = buildPlan.executeBroadcast[HashedRelation]()
     val broadcast = ctx.addReferenceObj("broadcast", broadcastRelation)
-    val clsName = broadcastRelation.value.getClass.getName
+    val clsName = BroadcastRelationInfo.of(broadcastRelation).relationClass
 
     // Inline mutable state since not many join operations in a task
     val relationTerm = ctx.addMutableState(clsName, "relation",
@@ -211,9 +218,8 @@ case class BroadcastHashJoinExec private(
 
   protected override def prepareRelation(ctx: CodegenContext): HashedRelationInfo = {
     val (broadcastRelation, relationTerm) = prepareBroadcast(ctx)
-    HashedRelationInfo(relationTerm,
-      broadcastRelation.value.keyIsUnique,
-      broadcastRelation.value == EmptyHashedRelation)
+    val info = BroadcastRelationInfo.of(broadcastRelation)
+    HashedRelationInfo(relationTerm, info.keyIsUnique, info.isEmpty)
   }
 
   /**

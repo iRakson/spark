@@ -145,7 +145,7 @@ case class EnsureRequirements(
                 .getOrElse(conf.numShufflePartitions)
               distribution match {
                 case BroadcastDistribution(mode) =>
-                  BroadcastExchangeExec(mode, child)
+                  ExecutorBroadcastExchangeExec.create(mode, child, conf)
                 case _: StatefulOpClusteredDistribution =>
                   ShuffleExchangeExec(
                     distribution.createPartitioning(numPartitions), child,

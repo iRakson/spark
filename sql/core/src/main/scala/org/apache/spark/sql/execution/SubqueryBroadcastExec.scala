@@ -27,6 +27,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.errors.QueryExecutionErrors
+import org.apache.spark.sql.execution.exchange.ShuffleBackedBroadcast
 import org.apache.spark.sql.execution.joins.{HashedRelation, HashJoin, LongHashedRelation}
 import org.apache.spark.sql.execution.metric.SQLMetrics
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
@@ -85,22 +86,14 @@ case class SubqueryBroadcastExec(
       SQLExecution.withExecutionId(session, executionId) {
         val beforeCollect = System.nanoTime()
 
-        val broadcastRelation = child.executeBroadcast[HashedRelation]().value
-        val exprs = if (broadcastRelation.isInstanceOf[LongHashedRelation]) {
-          indices.map { idx => HashJoin.extractKeyExprAt(buildKeys, idx) }
-        } else {
-          indices.map { idx =>
-            BoundReference(idx, buildKeys(idx).dataType, buildKeys(idx).nullable) }
-        }
-
-        val proj = UnsafeProjection.create(exprs)
-        val iter = broadcastRelation.keys()
-        val keyIter = iter.map(proj).map(_.copy())
-
-        val rows = if (broadcastRelation.keyIsUnique) {
-          keyIter.toArray[InternalRow]
-        } else {
-          keyIter.toArray[InternalRow].distinct
+        val (keyIndices, keys) = (indices, buildKeys)
+        val rows = child.executeBroadcast[HashedRelation]() match {
+          case onExecutors: ShuffleBackedBroadcast[HashedRelation @unchecked] =>
+            // The driver does not hold the relation: one executor extracts the keys.
+            onExecutors.runOnExecutor(sparkContext)(
+              SubqueryBroadcastExec.distinctKeys(_, keyIndices, keys))
+          case broadcast =>
+            SubqueryBroadcastExec.distinctKeys(broadcast.value, keyIndices, keys)
         }
         val beforeBuild = System.nanoTime()
         longMetric("collectTime") += (beforeBuild - beforeCollect) / 1000000
@@ -133,6 +126,27 @@ case class SubqueryBroadcastExec(
 }
 
 object SubqueryBroadcastExec {
+  /** The distinct values of the keys at `indices` in `relation`. */
+  private def distinctKeys(
+      relation: HashedRelation,
+      indices: Seq[Int],
+      buildKeys: Seq[Expression]): Array[InternalRow] = {
+    val exprs = if (relation.isInstanceOf[LongHashedRelation]) {
+      indices.map { idx => HashJoin.extractKeyExprAt(buildKeys, idx) }
+    } else {
+      indices.map { idx =>
+        BoundReference(idx, buildKeys(idx).dataType, buildKeys(idx).nullable) }
+    }
+
+    val proj = UnsafeProjection.create(exprs)
+    val keyIter = relation.keys().map(proj).map(_.copy())
+    if (relation.keyIsUnique) {
+      keyIter.toArray[InternalRow]
+    } else {
+      keyIter.toArray[InternalRow].distinct
+    }
+  }
+
   private[execution] val executionContext = ExecutionContext.fromExecutorService(
     ThreadUtils.newDaemonCachedThreadPool("dynamicpruning",
       SQLConf.get.getConf(StaticSQLConf.BROADCAST_EXCHANGE_MAX_THREAD_THRESHOLD)))

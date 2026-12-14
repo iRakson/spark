@@ -23,7 +23,7 @@ import org.apache.spark.sql.catalyst.plans.logical.Aggregate
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.execution._
-import org.apache.spark.sql.execution.exchange.BroadcastExchangeExec
+import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ExecutorBroadcastExchangeExec}
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, HashedRelationBroadcastMode, HashJoin}
 import org.apache.spark.sql.internal.SQLConf
 
@@ -49,16 +49,21 @@ case class PlanAdaptiveDynamicPruningFilters(
           HashJoin.rewriteKeyExpr(buildKeys), adaptivePlan.executedPlan.output)
         val mode = HashedRelationBroadcastMode(packedKeys)
         // plan a broadcast exchange of the build side of the join
-        val exchange = BroadcastExchangeExec(mode, adaptivePlan.executedPlan)
-
-        val canReuseExchange = conf.exchangeReuseEnabled && buildKeys.nonEmpty &&
-          find(rootPlan) {
-            case BroadcastHashJoinExec(_, _, _, BuildLeft, _, left, _, _, _) =>
-              left.sameResult(exchange)
-            case BroadcastHashJoinExec(_, _, _, BuildRight, _, _, right, _, _) =>
-              right.sameResult(exchange)
-            case _ => false
-          }.isDefined
+        // of the kind the join uses: driver-side or executor-side
+        val exchange = Seq(
+          BroadcastExchangeExec(mode, adaptivePlan.executedPlan),
+          ExecutorBroadcastExchangeExec(mode, adaptivePlan.executedPlan)
+        ).find { candidate =>
+          conf.exchangeReuseEnabled && buildKeys.nonEmpty &&
+            find(rootPlan) {
+              case BroadcastHashJoinExec(_, _, _, BuildLeft, _, left, _, _, _) =>
+                left.sameResult(candidate)
+              case BroadcastHashJoinExec(_, _, _, BuildRight, _, _, right, _, _) =>
+                right.sameResult(candidate)
+              case _ => false
+            }.isDefined
+        }.orNull
+        val canReuseExchange = exchange != null
 
         if (canReuseExchange) {
           exchange.setLogicalLink(adaptivePlan.executedPlan.logicalLink.get)

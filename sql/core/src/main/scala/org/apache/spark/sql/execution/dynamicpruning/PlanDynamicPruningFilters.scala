@@ -25,7 +25,7 @@ import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.DYNAMIC_PRUNING_SUBQUERY
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.execution.{InSubqueryExec, QueryExecution, SparkPlan, SubqueryBroadcastExec, SubqueryExec}
-import org.apache.spark.sql.execution.exchange.BroadcastExchangeExec
+import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ExecutorBroadcastExchangeExec}
 import org.apache.spark.sql.execution.joins._
 import org.apache.spark.sql.internal.SQLConf
 
@@ -58,20 +58,31 @@ case class PlanDynamicPruningFilters(sparkSession: SparkSession) extends Rule[Sp
         val name = s"dynamicpruning#${exprId.id}"
         // Using `sparkPlan` is a little hacky as it is based on the assumption that this rule is
         // the first to be applied (apart from `InsertAdaptiveSparkPlan`).
-        val canReuseExchange = conf.exchangeReuseEnabled && buildKeys.nonEmpty &&
-          plan.exists {
-            case BroadcastHashJoinExec(_, _, _, BuildLeft, _, left, _, _, _) =>
-              left.sameResult(sparkPlan)
-            case BroadcastHashJoinExec(_, _, _, BuildRight, _, _, right, _, _) =>
-              right.sameResult(sparkPlan)
-            case _ => false
+        // The build side of the join whose broadcast can be reused
+        val joinBuildSide = if (conf.exchangeReuseEnabled && buildKeys.nonEmpty) {
+          plan.collectFirst {
+            case BroadcastHashJoinExec(_, _, _, BuildLeft, _, left, _, _, _)
+              if left.sameResult(sparkPlan) => left
+            case BroadcastHashJoinExec(_, _, _, BuildRight, _, _, right, _, _)
+              if right.sameResult(sparkPlan) => right
           }
+        } else {
+          None
+        }
+        val canReuseExchange = joinBuildSide.isDefined
 
         if (canReuseExchange) {
           val executedPlan = QueryExecution.prepareExecutedPlan(sparkSession, sparkPlan)
           val mode = broadcastMode(buildKeys, executedPlan.output)
           // plan a broadcast exchange of the build side of the join
-          val exchange = BroadcastExchangeExec(mode, executedPlan)
+          // of the same kind (driver-side or executor-side) as EnsureRequirements will plan for
+          // the join, or the two are not recognized as the same exchange
+          val exchange =
+            if (ExecutorBroadcastExchangeExec.preferred(mode, joinBuildSide.get, conf)) {
+              ExecutorBroadcastExchangeExec(mode, executedPlan)
+            } else {
+              BroadcastExchangeExec(mode, executedPlan)
+            }
           // place the broadcast adaptor for reusing the broadcast results on the probe side
           val broadcastValues =
             SubqueryBroadcastExec(name, broadcastKeyIndices, buildKeys, exchange)

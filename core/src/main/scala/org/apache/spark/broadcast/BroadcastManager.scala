@@ -54,6 +54,13 @@ private[spark] class BroadcastManager(
 
   private val nextBroadcastId = new AtomicLong(0)
 
+  /**
+   * A new broadcast id, for a broadcast whose value is not held by this manager's factory (a
+   * broadcast that executors build themselves). Blocks stored under `BroadcastBlockId(id, _)` are
+   * removed by [[unbroadcast]] like those of any other broadcast.
+   */
+  private[spark] def newBroadcastId(): Long = nextBroadcastId.getAndIncrement()
+
   private[broadcast] val cachedValues =
     Collections.synchronizedMap(
       new ReferenceMap(ReferenceStrength.HARD, ReferenceStrength.WEAK)

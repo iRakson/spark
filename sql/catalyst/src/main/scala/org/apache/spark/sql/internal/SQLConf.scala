@@ -2092,6 +2092,59 @@ object SQLConf {
     .bytesConf(ByteUnit.BYTE)
     .createWithDefault(8L << 30)
 
+  val EXECUTOR_SIDE_BROADCAST_ENABLED =
+    buildConf("spark.sql.execution.executorSideBroadcast.enabled")
+      .doc("When true, the build side of a broadcast hash join that is larger than " +
+        "spark.sql.execution.executorSideBroadcast.minSize is not collected to the driver. " +
+        "It is written as a shuffle, and every executor reads that shuffle and builds the hash " +
+        "relation itself. Such joins may be planned for build sides up to " +
+        "spark.sql.execution.executorSideBroadcast.threshold. Null-aware anti joins, broadcast " +
+        "nested loop joins and streaming queries keep the driver-side broadcast.")
+      .version("4.1.2")
+      .booleanConf
+      .createWithDefault(false)
+
+  val EXECUTOR_SIDE_BROADCAST_THRESHOLD =
+    buildConf("spark.sql.execution.executorSideBroadcast.threshold")
+      .doc("With executor-side broadcast enabled, the maximum estimated size in bytes of a " +
+        "join side that is broadcast through executors. It applies in addition to " +
+        "spark.sql.autoBroadcastJoinThreshold, at planning time and in adaptive execution. " +
+        "For a completed shuffle the size is its row count times the estimated row size. The " +
+        "effective value is also limited by spark.sql.maxBroadcastTableSize and by " +
+        "spark.sql.execution.executorSideBroadcast.maxRelationFraction.")
+      .version("4.1.2")
+      .bytesConf(ByteUnit.BYTE)
+      .createWithDefaultString("1g")
+
+  val EXECUTOR_SIDE_BROADCAST_MIN_SIZE =
+    buildConf("spark.sql.execution.executorSideBroadcast.minSize")
+      .doc("With executor-side broadcast enabled, a build side whose estimated size in bytes " +
+        "is at or below this value still goes through the driver, which is faster for small " +
+        "relations. Defaults to spark.sql.autoBroadcastJoinThreshold.")
+      .version("4.1.2")
+      .bytesConf(ByteUnit.BYTE)
+      .createOptional
+
+  val EXECUTOR_SIDE_BROADCAST_MAX_RELATION_FRACTION =
+    buildConf("spark.sql.execution.executorSideBroadcast.maxRelationFraction")
+      .doc("The largest executor-side broadcast relation, as a fraction of an executor's " +
+        "unified (execution and storage) memory. Every executor holds the whole relation. " +
+        "Larger build sides are not planned as broadcast, and fail the query if they are met " +
+        "at run time.")
+      .version("4.1.2")
+      .doubleConf
+      .checkValue(v => v > 0 && v <= 1, "The fraction must be in (0, 1].")
+      .createWithDefault(0.3)
+
+  val EXECUTOR_SIDE_BROADCAST_REUSE_SHUFFLE =
+    buildConf("spark.sql.execution.executorSideBroadcast.reuseShuffle.enabled")
+      .doc("When true, an executor-side broadcast whose input is a completed shuffle stage of " +
+        "adaptive execution (a sort-merge join changed to a broadcast join) reads that " +
+        "shuffle directly instead of writing a new one.")
+      .version("4.1.2")
+      .booleanConf
+      .createWithDefault(true)
+
   val INTERRUPT_ON_CANCEL = buildConf("spark.sql.execution.interruptOnCancel")
     .doc("When true, all running tasks will be interrupted if one cancels a query.")
     .version("4.0.0")

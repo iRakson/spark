@@ -297,7 +297,7 @@ trait JoinSelectionHelper extends Logging {
       if (hintOnly) {
         hintToBroadcastLeft(join.hint)
       } else {
-        canBroadcastBySize(join.left, conf) && !hintToNotBroadcastLeft(join.hint) &&
+        canBroadcastHashJoinBySize(join.left, conf) && !hintToNotBroadcastLeft(join.hint) &&
           !BroadcastBuildCost.rejectBroadcast(join, buildLeft = true, conf)
       }
     }
@@ -305,7 +305,7 @@ trait JoinSelectionHelper extends Logging {
       if (hintOnly) {
         hintToBroadcastRight(join.hint)
       } else {
-        canBroadcastBySize(join.right, conf) && !hintToNotBroadcastRight(join.hint) &&
+        canBroadcastHashJoinBySize(join.right, conf) && !hintToNotBroadcastRight(join.hint) &&
           !BroadcastBuildCost.rejectBroadcast(join, buildLeft = false, conf)
       }
     }
@@ -374,6 +374,14 @@ trait JoinSelectionHelper extends Logging {
       conf.autoBroadcastJoinThreshold
     }
     plan.stats.sizeInBytes >= 0 && plan.stats.sizeInBytes <= autoBroadcastJoinThreshold
+  }
+
+  /**
+   * Whether `plan` can be the build side of a broadcast hash join: small enough for a driver-side
+   * broadcast or, with executor-side broadcast enabled, for an executor-side one.
+   */
+  def canBroadcastHashJoinBySize(plan: LogicalPlan, conf: SQLConf): Boolean = {
+    canBroadcastBySize(plan, conf) || ExecutorSideBroadcast.canBroadcast(plan, conf)
   }
 
   def canBuildBroadcastLeft(joinType: JoinType): Boolean = {
