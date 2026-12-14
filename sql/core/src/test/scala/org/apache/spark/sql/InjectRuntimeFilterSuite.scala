@@ -19,8 +19,8 @@ package org.apache.spark.sql
 
 import org.apache.spark.sql.catalyst.expressions.{Alias, BloomFilterMightContain, DynamicPruningSubquery, Literal}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, BloomFilterAggregate}
-import org.apache.spark.sql.catalyst.optimizer.MergeSubplans
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, LogicalPlan}
+import org.apache.spark.sql.catalyst.optimizer.{InjectRuntimeFilter, MergeSubplans}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LogicalPlan}
 import org.apache.spark.sql.execution.{ReusedSubqueryExec, SubqueryExec}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, AQEPropagateEmptyRelation}
 import org.apache.spark.sql.internal.SQLConf
@@ -481,6 +481,36 @@ class InjectRuntimeFilterSuite extends SharedSparkSession
       assert(dpps.nonEmpty && dpps.forall(!_.onlyInBroadcast),
         s"expected a dpp filter that runs for any join:\n$plan")
       assertDidNotRewriteWithBloomFilter(query)
+    }
+  }
+
+  test("Runtime bloom filter join: stack a bloom filter on a file-level dpp filter on " +
+    "the same column") {
+    val query = "select * from bf1 join bf2 on bf1.c1 = bf2.c2 where bf2.a2 = 62"
+    withSQLConf(SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "3000",
+      SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "2000") {
+      val plain = withSQLConf(SQLConf.RUNTIME_BLOOM_FILTER_ENABLED.key -> "false") {
+        sql(query).queryExecution.optimizedPlan
+      }
+      // a dpp filter on bf1.c1 that runs for any join, as PartitionPruning places it
+      def withDpp(fileLevel: Boolean): LogicalPlan = plain.transformUp {
+        case j @ Join(left, right, _, Some(cond), _) =>
+          val Seq(c1, c2) = Seq(left, right).map(side =>
+            cond.references.find(side.outputSet.contains).get)
+          val dpp = DynamicPruningSubquery(c1, right, Seq(c2), Seq(0), onlyInBroadcast = false)
+          if (fileLevel) dpp.setTagValue(DynamicPruningSubquery.FILE_LEVEL, ())
+          j.copy(left = Filter(dpp, left))
+      }
+      def blooms(plan: LogicalPlan, stack: Boolean): Int =
+        withSQLConf(SQLConf.RUNTIME_FILTER_STACK_ON_FILE_LEVEL_DPP.key -> stack.toString) {
+          getNumBloomFilters(InjectRuntimeFilter(plan))
+        }
+      assert(blooms(plain, stack = false) == 1)
+      // a partition-level dpp filter on the key: no bloom filter
+      assert(blooms(withDpp(fileLevel = false), stack = true) == 0)
+      // a file-level dpp filter on the key: a bloom filter only when stacking
+      assert(blooms(withDpp(fileLevel = true), stack = false) == 0)
+      assert(blooms(withDpp(fileLevel = true), stack = true) == 1)
     }
   }
 

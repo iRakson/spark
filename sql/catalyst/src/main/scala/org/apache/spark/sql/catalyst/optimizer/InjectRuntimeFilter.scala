@@ -283,24 +283,30 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
 
   // This checks if there is already a DPP filter, as this rule is called just after DPP.
   // With `ignoreBroadcastOnly`, DPP filters that are only kept for broadcast joins are not
-  // counted: they are removed when the join is planned as a shuffle join.
+  // counted: they are removed when the join is planned as a shuffle join. With
+  // `ignoreFileLevel`, DPP filters on file-level keys are not counted: they keep every row of
+  // the files they do not skip, so a bloom filter on the same key still removes rows.
   @tailrec
   private def hasDynamicPruningSubquery(
       left: LogicalPlan,
       right: LogicalPlan,
       leftKey: Expression,
       rightKey: Expression,
-      ignoreBroadcastOnly: Boolean): Boolean = {
+      ignoreBroadcastOnly: Boolean,
+      ignoreFileLevel: Boolean): Boolean = {
     def counts(dpp: DynamicPruningSubquery, key: Expression): Boolean =
-      dpp.pruningKey.fastEquals(key) && !(ignoreBroadcastOnly && dpp.onlyInBroadcast)
+      dpp.pruningKey.fastEquals(key) && !(ignoreBroadcastOnly && dpp.onlyInBroadcast) &&
+        !(ignoreFileLevel && dpp.getTagValue(DynamicPruningSubquery.FILE_LEVEL).isDefined)
 
     (left, right) match {
       case (Filter(dpp: DynamicPruningSubquery, plan), _) =>
         counts(dpp, leftKey) ||
-          hasDynamicPruningSubquery(plan, right, leftKey, rightKey, ignoreBroadcastOnly)
+          hasDynamicPruningSubquery(
+            plan, right, leftKey, rightKey, ignoreBroadcastOnly, ignoreFileLevel)
       case (_, Filter(dpp: DynamicPruningSubquery, plan)) =>
         counts(dpp, rightKey) ||
-          hasDynamicPruningSubquery(left, plan, leftKey, rightKey, ignoreBroadcastOnly)
+          hasDynamicPruningSubquery(
+            left, plan, leftKey, rightKey, ignoreBroadcastOnly, ignoreFileLevel)
       case _ => false
     }
   }
@@ -320,6 +326,7 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
   private def tryInjectRuntimeFilter(plan: LogicalPlan): LogicalPlan = {
     var filterCounter = 0
     val numFilterThreshold = conf.getConf(SQLConf.RUNTIME_FILTER_NUMBER_THRESHOLD)
+    val ignoreFileLevelDpp = conf.getConf(SQLConf.RUNTIME_FILTER_STACK_ON_FILE_LEVEL_DPP)
     plan transformUp {
       case join @ ExtractEquiJoinKeys(joinType, leftKeys, rightKeys, _, _, left, right, hint) =>
         var newLeft = left
@@ -332,7 +339,8 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
             conf.getConf(SQLConf.RUNTIME_FILTER_IGNORE_BROADCAST_ONLY_DPP) &&
               isProbablyShuffleJoin(left, right, hint)
           if (filterCounter < numFilterThreshold &&
-            !hasDynamicPruningSubquery(left, right, l, r, ignoreBroadcastOnlyDpp) &&
+            !hasDynamicPruningSubquery(
+              left, right, l, r, ignoreBroadcastOnlyDpp, ignoreFileLevelDpp) &&
             isSimpleExpression(l) && isSimpleExpression(r)) {
             val oldLeft = newLeft
             val oldRight = newRight

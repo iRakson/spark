@@ -19,7 +19,7 @@ package org.apache.spark.sql
 
 import org.scalatest.GivenWhenThen
 
-import org.apache.spark.sql.catalyst.expressions.{DynamicPruningExpression, Expression}
+import org.apache.spark.sql.catalyst.expressions.{DynamicPruningExpression, DynamicPruningSubquery, Expression}
 import org.apache.spark.sql.catalyst.expressions.CodegenObjectFactoryMode._
 import org.apache.spark.sql.catalyst.plans.ExistenceJoin
 import org.apache.spark.sql.connector.catalog.{InMemoryTableCatalog, InMemoryTableWithV2FilterCatalog}
@@ -1901,6 +1901,17 @@ abstract class DynamicPartitionPruningV2FilterSuite
         SQLConf.DYNAMIC_PARTITION_PRUNING_REUSE_BROADCAST_ONLY.key -> "false") {
         checkPartitionPruningPredicate(query("fact_file"), false, true)
         checkAnswer(query("fact_file"), query("fact_sk"))
+      }
+
+      Given("the dpp filters of file-level keys are marked as such")
+      withSQLConf(SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "true") {
+        def fileLevel(table: String): Seq[Boolean] =
+          query(table).queryExecution.optimizedPlan.flatMap(_.expressions.flatMap(_.collect {
+            case d: DynamicPruningSubquery =>
+              d.getTagValue(DynamicPruningSubquery.FILE_LEVEL).isDefined
+          }))
+        assert(fileLevel("fact_file") == Seq(true))
+        assert(fileLevel("fact_sk") == Seq(false))
       }
     }
   }

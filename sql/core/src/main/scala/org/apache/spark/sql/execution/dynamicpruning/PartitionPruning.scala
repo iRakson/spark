@@ -115,19 +115,20 @@ object PartitionPruning extends Rule[LogicalPlan] with PredicateHelper with Join
     // DPP subquery would fail on the UDF. File-level attributes prune only as well as the data is
     // clustered on them, so the benefit estimate (which assumes partition pruning) does not apply:
     // only reuse a broadcast for them.
+    val fileLevel = isFileLevelKey(pruningKey, partScan)
     lazy val hasBenefit = !needsUDFExtraction(filteringPlan, filteringKeys) &&
-      !isFileLevelKey(pruningKey, partScan) && pruningHasBenefit(
+      !fileLevel && pruningHasBenefit(
       pruningKey, partScan, filteringKeys.head, filteringPlan)
     if (reuseEnabled || hasBenefit) {
       // insert a DynamicPruning wrapper to identify the subquery during query planning
-      Filter(
-        DynamicPruningSubquery(
-          pruningKey,
-          filteringPlan,
-          joinKeys,
-          indices,
-          conf.dynamicPartitionPruningReuseBroadcastOnly || !hasBenefit),
-        pruningPlan)
+      val dpp = DynamicPruningSubquery(
+        pruningKey,
+        filteringPlan,
+        joinKeys,
+        indices,
+        conf.dynamicPartitionPruningReuseBroadcastOnly || !hasBenefit)
+      if (fileLevel) dpp.setTagValue(DynamicPruningSubquery.FILE_LEVEL, ())
+      Filter(dpp, pruningPlan)
     } else {
       // abort dynamic partition pruning
       pruningPlan

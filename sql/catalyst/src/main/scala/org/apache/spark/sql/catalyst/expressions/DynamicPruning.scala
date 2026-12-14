@@ -21,8 +21,8 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.logical.{HintInfo, LogicalPlan}
+import org.apache.spark.sql.catalyst.trees.{TreeNodeTag, UnaryLike}
 import org.apache.spark.sql.catalyst.trees.TreePattern._
-import org.apache.spark.sql.catalyst.trees.UnaryLike
 
 trait DynamicPruning extends Predicate
 
@@ -97,6 +97,16 @@ case class DynamicPruningSubquery(
 
   override protected def withNewChildInternal(newChild: Expression): DynamicPruningSubquery =
     copy(pruningKey = newChild)
+}
+
+object DynamicPruningSubquery {
+  /**
+   * Set on a [[DynamicPruningSubquery]] whose pruning key the scan can only use at file
+   * granularity, e.g. with per-file column bounds (see
+   * `SupportsRuntimeV2Filtering.fileLevelFilterAttributes`). Such a filter skips files and
+   * row groups but keeps every row of the files it reads.
+   */
+  val FILE_LEVEL: TreeNodeTag[Unit] = TreeNodeTag[Unit]("dynamicPruningFileLevel")
 }
 
 /**

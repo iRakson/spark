@@ -801,6 +801,17 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val RUNTIME_FILTER_STACK_ON_FILE_LEVEL_DPP =
+    buildConf("spark.sql.optimizer.runtimeFilter.stackOnFileLevelDpp.enabled")
+      .doc("When true, a dynamic pruning filter on a key that the data source can only use at " +
+        "file granularity (e.g. per-file column bounds) does not stop a runtime bloom filter " +
+        "from being injected on the same key. The dynamic pruning filter skips files and row " +
+        "groups; the bloom filter removes the non-matching rows of the files that are still " +
+        "read before they are shuffled. The usual bloom filter conditions still apply.")
+      .version("4.1.2")
+      .booleanConf
+      .createWithDefault(false)
+
   val RUNTIME_BLOOM_FILTER_NDV_GATING_ENABLED =
     buildConf("spark.sql.optimizer.runtimeFilter.ndvGating.enabled")
       .doc("When true and statistics give the number of distinct join keys on both sides of a " +
