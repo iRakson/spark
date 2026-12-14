@@ -398,8 +398,10 @@ object CadenceHooks extends Logging {
     val colStats = stats.columns.flatMap { case (name, cs) =>
       table.schema.find(_.name == name).map(f => name -> toCatalogColumnStat(f.dataType, cs))
     }
-    val columnGroupNdv = stats.columnGroups.map { case (key, g) =>
-      CadenceColumnGroups.columns(key) -> BigInt(math.min(g.ndv, stats.rowCount))
+    // A group without rows (or with a null in every row) has no joint NDV to record.
+    val columnGroupNdv = stats.columnGroups.collect {
+      case (key, g) if math.min(g.ndv, stats.rowCount) > 0 =>
+        CadenceColumnGroups.columns(key) -> BigInt(math.min(g.ndv, stats.rowCount))
     }
     val catalogStats = CatalogStatistics(
       sizeInBytes = BigInt(math.max(stats.totalSizeAfter, 0L)),
@@ -431,8 +433,11 @@ object CadenceHooks extends Logging {
       case _ =>
         (dataType.defaultSize.toLong, dataType.defaultSize.toLong)
     }
+    // The NDV sketch skips empty strings and binaries, so a column holding only those reports
+    // no distinct value; filter estimation divides by the distinct count of a non-null column.
+    val ndv = if (cs.nonNullCount > 0) math.max(math.min(cs.ndv, cs.nonNullCount), 1L) else 0L
     CatalogColumnStat(
-      distinctCount = Some(BigInt(math.min(cs.ndv, cs.nonNullCount))),
+      distinctCount = Some(BigInt(ndv)),
       min = cs.min,
       max = cs.max,
       nullCount = Some(BigInt(cs.nullCount)),
