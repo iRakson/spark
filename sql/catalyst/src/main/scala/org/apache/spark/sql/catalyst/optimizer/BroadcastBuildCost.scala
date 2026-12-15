@@ -110,8 +110,8 @@ object BroadcastBuildCost extends JoinSelectionHelper {
     case j: Join if pipelinedOnly =>
       // The broadcast child of a join runs as its own stage; a shuffled join's inputs sit behind
       // exchanges. Only the streamed side of a broadcast join stays in the pipeline.
-      val left = canBroadcastHashJoinBySize(j.left, conf)
-      val right = canBroadcastHashJoinBySize(j.right, conf)
+      val left = canBroadcastHashJoinBySize(j.left, j.right, conf)
+      val right = canBroadcastHashJoinBySize(j.right, j.left, conf)
       if (right && (!left || j.right.stats.sizeInBytes <= j.left.stats.sizeInBytes)) {
         scanRows(j.left, pipelinedOnly, conf)
       } else if (left) {

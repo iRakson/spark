@@ -19,7 +19,7 @@ package org.apache.spark.sql.catalyst.optimizer
 
 import org.apache.spark.{SparkConf, SparkEnv}
 import org.apache.spark.internal.config
-import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
 import org.apache.spark.sql.internal.SQLConf
 
@@ -69,7 +69,7 @@ object ExecutorSideBroadcast {
     math.min(byMemory, conf.maxBroadcastTableSizeInBytes)
   }
 
-  /** The largest estimated build side that is planned as an executor-side broadcast. */
+  /** The largest estimated relation that is planned as an executor-side broadcast. */
   def threshold(conf: SQLConf): Long =
     math.min(conf.getConf(SQLConf.EXECUTOR_SIDE_BROADCAST_THRESHOLD), maxRelationSize(conf))
 
@@ -78,12 +78,51 @@ object ExecutorSideBroadcast {
     conf.getConf(SQLConf.EXECUTOR_SIDE_BROADCAST_MIN_SIZE)
       .getOrElse(math.max(conf.autoBroadcastJoinThreshold, 0L))
 
-  /** Whether `plan` is small enough to be the build side of an executor-side broadcast join. */
-  def canBroadcast(plan: LogicalPlan, conf: SQLConf): Boolean = {
-    conf.getConf(SQLConf.EXECUTOR_SIDE_BROADCAST_ENABLED) && !plan.isStreaming && {
-      val size = estimatedSize(plan)
+  // What a hash relation holds for every row besides the row itself: its key, its length and
+  // the entries of the hash table. Relations measured at 60 to 100 bytes a row for narrow rows.
+  private val RELATION_OVERHEAD_PER_ROW = 48
+
+  /** The estimated number of rows of `plan`, derived from its size when it is not known. */
+  def estimatedRows(plan: LogicalPlan): BigInt = {
+    val stats = plan.stats
+    stats.rowCount.getOrElse(stats.sizeInBytes / EstimationUtils.getSizePerRow(plan.output))
+  }
+
+  /** The estimated size in memory of a hash relation built from `plan`. */
+  def estimatedRelationSize(plan: LogicalPlan): BigInt =
+    estimatedSize(plan) + estimatedRows(plan) * RELATION_OVERHEAD_PER_ROW
+
+  /** The estimated size in memory of a hash relation of `rows` rows taking `rowBytes` bytes. */
+  def relationSize(rows: Long, rowBytes: Long): Long = rowBytes + rows * RELATION_OVERHEAD_PER_ROW
+
+  /** Whether the rows of `plan` have been shuffled already, in adaptive execution. */
+  private def alreadyShuffled(plan: LogicalPlan): Boolean = plan match {
+    case p: Project => alreadyShuffled(p.child)
+    case f: Filter => alreadyShuffled(f.child)
+    case p => p.nodeName == "LogicalQueryStage" || p.stats.isRuntime
+  }
+
+  /**
+   * Whether building a relation from `build` on every executor costs less than shuffling and
+   * sorting `probe`. A relation is built by one thread per executor, whatever the size of the
+   * cluster, while a shuffle and a sort use all of its cores: the build pays off only against a
+   * streamed side many times its size, and never against one that has been shuffled already.
+   */
+  def worthBuilding(build: LogicalPlan, probe: LogicalPlan, conf: SQLConf): Boolean = {
+    val ratio = conf.getConf(SQLConf.EXECUTOR_SIDE_BROADCAST_MIN_PROBE_ROWS_PER_BUILD_ROW)
+    ratio <= 0 || (!alreadyShuffled(probe) &&
+      BigDecimal(estimatedRows(probe)) >= BigDecimal(estimatedRows(build)) * ratio)
+  }
+
+  /**
+   * Whether `build` is small enough to be the build side of an executor-side broadcast join
+   * with `probe`, and worth building.
+   */
+  def canBroadcast(build: LogicalPlan, probe: LogicalPlan, conf: SQLConf): Boolean = {
+    conf.getConf(SQLConf.EXECUTOR_SIDE_BROADCAST_ENABLED) && !build.isStreaming && {
+      val size = estimatedRelationSize(build)
       size >= 0 && size <= threshold(conf)
-    }
+    } && worthBuilding(build, probe, conf)
   }
 
   /** Whether a broadcast of `plan` for a hash join should be built by the executors. */

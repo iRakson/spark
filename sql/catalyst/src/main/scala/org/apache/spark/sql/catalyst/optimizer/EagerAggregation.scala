@@ -163,7 +163,7 @@ object EagerAggregation extends Rule[LogicalPlan] with PredicateHelper with Join
     val other = if (s eq join.left) join.right else join.left
     if (conf.getConf(SQLConf.EAGER_AGGREGATION_SKIP_BROADCAST_JOINS) &&
         (hintToBroadcastLeft(join.hint) || hintToBroadcastRight(join.hint) ||
-          canBroadcastHashJoinBySize(other, conf))) {
+          canBroadcastHashJoinBySize(other, s, conf))) {
       return None
     }
 

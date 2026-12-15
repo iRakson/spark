@@ -57,6 +57,7 @@ class ExecutorSideBroadcastClusterSuite extends QueryTest with SQLTestUtils
   private val onExecutors = Seq(
     SQLConf.EXECUTOR_SIDE_BROADCAST_ENABLED.key -> "true",
     SQLConf.EXECUTOR_SIDE_BROADCAST_MIN_SIZE.key -> "0",
+    SQLConf.EXECUTOR_SIDE_BROADCAST_MIN_PROBE_ROWS_PER_BUILD_ROW.key -> "0",
     SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1")
 
   private def holders(broadcast: ShuffleBackedBroadcast[_]): Int = {

@@ -2106,15 +2106,28 @@ object SQLConf {
 
   val EXECUTOR_SIDE_BROADCAST_THRESHOLD =
     buildConf("spark.sql.execution.executorSideBroadcast.threshold")
-      .doc("With executor-side broadcast enabled, the maximum estimated size in bytes of a " +
-        "join side that is broadcast through executors. It applies in addition to " +
+      .doc("With executor-side broadcast enabled, the maximum estimated size in bytes of the " +
+        "hash relation of a join side that is broadcast through executors: its rows plus " +
+        "about 48 bytes a row. It applies in addition to " +
         "spark.sql.autoBroadcastJoinThreshold, at planning time and in adaptive execution. " +
-        "For a completed shuffle the size is its row count times the estimated row size. The " +
-        "effective value is also limited by spark.sql.maxBroadcastTableSize and by " +
+        "The effective value is also limited by spark.sql.maxBroadcastTableSize and by " +
         "spark.sql.execution.executorSideBroadcast.maxRelationFraction.")
       .version("4.1.2")
       .bytesConf(ByteUnit.BYTE)
       .createWithDefaultString("1g")
+
+  val EXECUTOR_SIDE_BROADCAST_MIN_PROBE_ROWS_PER_BUILD_ROW =
+    buildConf("spark.sql.execution.executorSideBroadcast.minProbeRowsPerBuildRow")
+      .doc("A join is planned with an executor-side broadcast only when the other side has at " +
+        "least this many estimated rows for every row broadcast, and has not been shuffled " +
+        "already by adaptive execution. Every executor builds the relation with one thread, " +
+        "while the shuffle and sort it replaces use all cores of the cluster, so the value " +
+        "should be near the number of executor cores of an application. 0 plans every build " +
+        "side under the size threshold as a broadcast.")
+      .version("4.1.2")
+      .doubleConf
+      .checkValue(_ >= 0, "The value must not be negative.")
+      .createWithDefault(50.0)
 
   val EXECUTOR_SIDE_BROADCAST_MIN_SIZE =
     buildConf("spark.sql.execution.executorSideBroadcast.minSize")

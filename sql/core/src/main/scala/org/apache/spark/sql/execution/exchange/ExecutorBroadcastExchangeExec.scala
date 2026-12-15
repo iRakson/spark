@@ -355,11 +355,13 @@ case class ExecutorBroadcastExchangeExec(
           throw QueryExecutionErrors.cannotBroadcastTableOverMaxTableRowsError(
             maxBroadcastRows, numRows)
         }
-        // Checked before any executor builds the relation, which is at least as large as its
-        // rows, and again on the relation's real size.
+        // Checked on the expected size of the relation before any executor builds it, so that
+        // no executor runs out of memory doing so, and again on its real size.
         val maxBytes = ExecutorSideBroadcast.maxRelationSize(conf)
-        if (rowBytes >= maxBytes) {
-          throw QueryExecutionErrors.cannotBroadcastTableOverMaxTableBytesError(maxBytes, rowBytes)
+        val expectedBytes = ExecutorSideBroadcast.relationSize(numRows, rowBytes)
+        if (expectedBytes >= maxBytes) {
+          throw QueryExecutionErrors.cannotBroadcastTableOverMaxTableBytesError(
+            maxBytes, expectedBytes)
         }
 
         val broadcasted = new ShuffleBackedBroadcast[Any](

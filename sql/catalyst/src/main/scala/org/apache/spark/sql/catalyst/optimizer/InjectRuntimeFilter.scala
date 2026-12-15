@@ -223,7 +223,8 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
   private def isProbablyShuffleJoin(left: LogicalPlan,
       right: LogicalPlan, hint: JoinHint): Boolean = {
     !hintToBroadcastLeft(hint) && !hintToBroadcastRight(hint) &&
-      !canBroadcastHashJoinBySize(left, conf) && !canBroadcastHashJoinBySize(right, conf)
+      !canBroadcastHashJoinBySize(left, right, conf) &&
+      !canBroadcastHashJoinBySize(right, left, conf)
   }
 
   private def probablyHasShuffle(plan: LogicalPlan): Boolean = {

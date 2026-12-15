@@ -37,6 +37,7 @@ class ExecutorSideBroadcastJoinSuite
   private val onExecutors = Seq(
     SQLConf.EXECUTOR_SIDE_BROADCAST_ENABLED.key -> "true",
     SQLConf.EXECUTOR_SIDE_BROADCAST_MIN_SIZE.key -> "0",
+    SQLConf.EXECUTOR_SIDE_BROADCAST_MIN_PROBE_ROWS_PER_BUILD_ROW.key -> "0",
     SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1")
 
   private def plan(df: DataFrame): SparkPlan = df.queryExecution.executedPlan
@@ -181,11 +182,12 @@ class ExecutorSideBroadcastJoinSuite
     def r(rows: Int): DataFrame = spark.range(0, rows).select($"id".as("k")).as("r")
     def joined(rows: Int): DataFrame = l.join(r(rows), $"l.k" === $"r.k")
 
-    // range(n) is estimated at 8 * n bytes
+    // range(n) is estimated at 8 * n bytes, and its relation at 56 * n bytes
     withSQLConf(
         SQLConf.EXECUTOR_SIDE_BROADCAST_ENABLED.key -> "true",
+        SQLConf.EXECUTOR_SIDE_BROADCAST_MIN_PROBE_ROWS_PER_BUILD_ROW.key -> "0",
         SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "8000",
-        SQLConf.EXECUTOR_SIDE_BROADCAST_THRESHOLD.key -> "80000") {
+        SQLConf.EXECUTOR_SIDE_BROADCAST_THRESHOLD.key -> "560000") {
       // small enough for the driver
       val viaDriver = joined(500)
       checkAnswer(viaDriver.agg(count("*")), Row(500L))
@@ -213,10 +215,60 @@ class ExecutorSideBroadcastJoinSuite
     // disabled: the larger threshold is not used
     withSQLConf(
         SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "8000",
-        SQLConf.EXECUTOR_SIDE_BROADCAST_THRESHOLD.key -> "80000") {
+        SQLConf.EXECUTOR_SIDE_BROADCAST_THRESHOLD.key -> "560000") {
       val df = joined(5000)
       assert(df.collect().length == 5000)
       assert(broadcastJoins(df).isEmpty)
+    }
+  }
+
+  test("a build side is broadcast only against a much larger streamed side") {
+    val l = spark.range(0, 100000).select($"id".as("k"), $"id".as("v")).as("l")
+    val r = spark.range(0, 5000).select($"id".as("k")).as("r")
+    def joined: DataFrame = l.join(r, $"l.k" === $"r.k")
+    val enabled = Seq(
+      SQLConf.EXECUTOR_SIDE_BROADCAST_ENABLED.key -> "true",
+      SQLConf.EXECUTOR_SIDE_BROADCAST_MIN_SIZE.key -> "0",
+      SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false")
+
+    // 20 streamed rows for every row broadcast: not enough by default
+    withSQLConf(enabled: _*) {
+      val df = joined
+      assert(df.collect().length == 5000)
+      assert(broadcastJoins(df).isEmpty)
+    }
+    withSQLConf((enabled :+
+        (SQLConf.EXECUTOR_SIDE_BROADCAST_MIN_PROBE_ROWS_PER_BUILD_ROW.key -> "10")): _*) {
+      val df = joined
+      assert(df.collect().length == 5000)
+      assert(executorExchanges(df).size == 1)
+      // the larger side is never the one broadcast
+      assert(executorExchanges(df).head.child.output.size == 1)
+    }
+    withSQLConf((enabled :+
+        (SQLConf.EXECUTOR_SIDE_BROADCAST_MIN_PROBE_ROWS_PER_BUILD_ROW.key -> "21")): _*) {
+      val df = joined
+      assert(df.collect().length == 5000)
+      assert(broadcastJoins(df).isEmpty)
+    }
+  }
+
+  test("a join whose streamed side is shuffled already stays a sort-merge join") {
+    val l = spark.range(0, 100000).select($"id".as("k"), ($"id" * 2).as("v")).as("l")
+    // estimated at 800 KB when planned, 100 rows when run
+    val r = spark.range(0, 100000).filter($"id" % 1000 === 0).select($"id".as("k")).as("r")
+    withSQLConf(
+        SQLConf.EXECUTOR_SIDE_BROADCAST_ENABLED.key -> "true",
+        SQLConf.EXECUTOR_SIDE_BROADCAST_MIN_SIZE.key -> "0",
+        SQLConf.EXECUTOR_SIDE_BROADCAST_MIN_PROBE_ROWS_PER_BUILD_ROW.key -> "1",
+        SQLConf.EXECUTOR_SIDE_BROADCAST_THRESHOLD.key -> "20000",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true") {
+      val df = l.join(r, $"l.k" === $"r.k")
+      assert(df.collect().length == 100)
+      assert(broadcastJoins(df).isEmpty)
+      assert(collect(plan(df)) { case j: SortMergeJoinExec => j }.size == 1)
     }
   }
 
