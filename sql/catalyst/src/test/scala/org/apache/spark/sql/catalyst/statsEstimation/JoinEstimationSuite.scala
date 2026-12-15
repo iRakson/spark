@@ -21,7 +21,7 @@ import java.sql.{Date, Timestamp}
 
 import scala.collection.mutable
 
-import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeMap, AttributeReference, AttributeSet, EqualTo, Expression, LessThan}
+import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeMap, AttributeReference, AttributeSet, EqualTo, Expression, LessThan, Literal, Not, Rand}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils._
@@ -515,6 +515,50 @@ class JoinEstimationSuite extends StatsEstimationTestBase with SQLHelper {
     }
     withSQLConf(SQLConf.CBO_SEMI_JOIN_SELECTIVITY_ENABLED.key -> "false") {
       assert(semi(fact, dates, 0 -> 0).stats.rowCount.contains(BigInt(100000)))
+    }
+  }
+
+  test("inner join condition beyond the equi-join keys") {
+    def col(name: String, ndv: Int, min: Int, max: Int): (Attribute, ColumnStat) =
+      (AttributeReference(name, IntegerType)(): Attribute) -> ColumnStat(
+        distinctCount = Some(ndv), min = Some(min), max = Some(max), nullCount = Some(0),
+        avgLen = Some(4), maxLen = Some(4))
+    def table(rows: Int, cols: (Attribute, ColumnStat)*): StatsTestPlan = StatsTestPlan(
+      outputList = cols.map(_._1), rowCount = rows, attributeStats = AttributeMap(cols))
+    val sales = table(1000, col("s_item", 100, 1, 100), col("s_qty", 100, 1, 100))
+    val stock = table(5000, col("i_item", 100, 1, 100), col("i_qty", 10, 1, 10))
+    val keys = EqualTo(sales.output(0), stock.output(0))
+    def rows(joinType: JoinType, condition: Expression): Option[BigInt] =
+      Join(sales, stock, joinType, Some(condition), JoinHint.NONE).stats.rowCount
+
+    // 1000 * 5000 / 100 rows by the keys
+    withSQLConf(SQLConf.CBO_JOIN_RESIDUAL_SELECTIVITY_ENABLED.key -> "true") {
+      assert(rows(Inner, keys).contains(BigInt(50000)))
+      // a column of one side compared with a literal: 1 of the 10 quantities
+      assert(rows(Inner, And(keys, EqualTo(stock.output(1), Literal(3))))
+        .contains(BigInt(5000)))
+      // columns of both sides compared with each other: fewer rows than by the keys alone
+      val both = rows(Inner, And(keys, LessThan(stock.output(1), sales.output(1)))).get
+      assert(both > 0 && both < 50000)
+      // no equi-join key at all: fewer rows than the cartesian product
+      val nonEqui = rows(Inner, LessThan(stock.output(1), sales.output(1))).get
+      assert(nonEqui > 0 && nonEqui < BigInt(1000) * 5000)
+      // two columns with the same value range that must differ: every row stays
+      val orders1 = table(1000, col("o_number", 100, 1, 100), col("o_warehouse", 5, 1, 5))
+      val orders2 = table(1000, col("o_number", 100, 1, 100), col("o_warehouse", 5, 1, 5))
+      val differ = Join(orders1, orders2, Inner, Some(And(
+        EqualTo(orders1.output(0), orders2.output(0)),
+        Not(EqualTo(orders1.output(1), orders2.output(1))))), JoinHint.NONE)
+      assert(differ.stats.rowCount.contains(BigInt(10000)))
+      // a condition that cannot be estimated keeps every row
+      assert(rows(Inner, And(keys, EqualTo(Rand(1), Literal(0.5d)))).contains(BigInt(50000)))
+      // outer joins are not changed
+      assert(rows(LeftOuter, And(keys, EqualTo(stock.output(1), Literal(3))))
+        .contains(BigInt(50000)))
+    }
+    withSQLConf(SQLConf.CBO_JOIN_RESIDUAL_SELECTIVITY_ENABLED.key -> "false") {
+      assert(rows(Inner, And(keys, EqualTo(stock.output(1), Literal(3))))
+        .contains(BigInt(50000)))
     }
   }
 

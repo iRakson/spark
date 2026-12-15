@@ -21,13 +21,20 @@ import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeMap, AttributeReference, AttributeSet, Expression, ExpressionSet}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeMap, AttributeReference, AttributeSet, Equality, Expression, ExpressionSet, Not}
+import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans._
-import org.apache.spark.sql.catalyst.plans.logical.{ColumnStat, Histogram, Join, LogicalPlan, Statistics}
+import org.apache.spark.sql.catalyst.plans.logical.{ColumnStat, Filter, Histogram, Join, LeafNode, LogicalPlan, Statistics}
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils._
 import org.apache.spark.sql.internal.SQLConf
 
+/** A relation with given statistics: the estimated output of a join, to estimate a filter on. */
+private[statsEstimation] case class EstimatedRelation(
+    output: Seq[Attribute],
+    estimated: Statistics) extends LeafNode {
+  override def computeStats(): Statistics = estimated
+}
 
 case class JoinEstimation(join: Join) extends Logging {
 
@@ -40,13 +47,41 @@ case class JoinEstimation(join: Join) extends Logging {
    */
   def estimate: Option[Statistics] = {
     join.joinType match {
-      case Inner | Cross | LeftOuter | RightOuter | FullOuter =>
+      case Inner | Cross =>
+        estimateInnerOuterJoin().map(applyResidualCondition)
+      case LeftOuter | RightOuter | FullOuter =>
         estimateInnerOuterJoin()
       case LeftSemi | LeftAnti =>
         estimateLeftSemiAntiJoin()
       case _ =>
         logDebug(s"[CBO] Unsupported join type: ${join.joinType}")
         None
+    }
+  }
+
+  /**
+   * Applies the part of an inner join's condition that the equi-join keys do not cover, as a
+   * filter over the join's estimated output. Conditions filter estimation cannot handle keep
+   * every row, as before.
+   */
+  private def applyResidualCondition(equiJoinStats: Statistics): Statistics = {
+    if (!SQLConf.get.cboJoinResidualSelectivityEnabled ||
+        !equiJoinStats.rowCount.exists(_ > 0)) {
+      equiJoinStats
+    } else {
+      val residual = join match {
+        case ExtractEquiJoinKeys(_, _, _, otherCondition, _, _, _, _) => otherCondition
+        case _ => join.condition
+      }
+      residual.flatMap { condition =>
+        // Filter estimation takes two columns with the same value range as always equal, so
+        // "a <> b" on such columns (TPC-DS q95: two warehouses of one order) would keep no row.
+        // Two different columns are rarely equal: let the inequality keep every row.
+        val estimable = condition.transform {
+          case Not(Equality(_: Attribute, _: Attribute)) => TrueLiteral
+        }
+        FilterEstimation(Filter(estimable, EstimatedRelation(join.output, equiJoinStats))).estimate
+      }.getOrElse(equiJoinStats)
     }
   }
 

@@ -4463,6 +4463,16 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val CBO_JOIN_RESIDUAL_SELECTIVITY_ENABLED =
+    buildConf("spark.sql.cbo.joinResidualSelectivity.enabled")
+      .doc("Estimate the part of an inner join's condition that is not an equality between " +
+        "the two sides' keys (for example a.x < b.y, or a disjunction over columns of both " +
+        "sides) as a filter over the join's output. Without it only the equi-join keys are " +
+        "estimated and the rest of the condition is assumed to keep every row.")
+      .version("4.1.0")
+      .booleanConf
+      .createWithDefault(false)
+
   val UPDATE_PART_STATS_IN_ANALYZE_TABLE_ENABLED =
     buildConf("spark.sql.statistics.updatePartitionStatsInAnalyzeTable.enabled")
       .doc("When this config is enabled, Spark will also update partition statistics in analyze " +
@@ -8676,6 +8686,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
     getConf(SQLConf.CBO_CHAR_PADDING_ESTIMATION_ENABLED)
 
   def cboUnionNdvEnabled: Boolean = getConf(SQLConf.CBO_UNION_NDV_ENABLED)
+
+  def cboJoinResidualSelectivityEnabled: Boolean =
+    getConf(SQLConf.CBO_JOIN_RESIDUAL_SELECTIVITY_ENABLED)
 
   def cboSemiJoinSelectivityEnabled: Boolean = getConf(SQLConf.CBO_SEMI_JOIN_SELECTIVITY_ENABLED)
 
