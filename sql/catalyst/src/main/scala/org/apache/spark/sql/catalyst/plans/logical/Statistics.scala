@@ -62,6 +62,16 @@ case class Statistics(
     isRuntime: Boolean = false,
     columnGroupNdv: Seq[(AttributeSet, BigInt)] = Nil) {
 
+  /**
+   * The constructor without `columnGroupNdv`, kept for code compiled against Spark releases
+   * that do not have it, such as native execution plugins.
+   */
+  def this(
+      sizeInBytes: BigInt,
+      rowCount: Option[BigInt],
+      attributeStats: AttributeMap[ColumnStat],
+      isRuntime: Boolean) = this(sizeInBytes, rowCount, attributeStats, isRuntime, Nil)
+
   override def toString: String = "Statistics(" + simpleString + ")"
 
   /** Readable string representation for the Statistics. */
