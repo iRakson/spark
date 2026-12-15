@@ -4484,6 +4484,18 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val CBO_JOIN_KEY_OVERLAP_ENABLED =
+    buildConf("spark.sql.cbo.joinKeyOverlap.enabled")
+      .doc("When both sides of an equi-join are tables with sketches of their join key's " +
+        "distinct values, scale the join's estimated rows by the share of key values the two " +
+        "tables have in common: common / min(V(L.key), V(R.key)). Without it the key values " +
+        "of the side with fewer are all assumed to exist on the other side, which overestimates " +
+        "joins of unrelated tables, such as two fact tables joined on (customer, item). " +
+        "Never raises the estimate.")
+      .version("4.1.0")
+      .booleanConf
+      .createWithDefault(false)
+
   val UPDATE_PART_STATS_IN_ANALYZE_TABLE_ENABLED =
     buildConf("spark.sql.statistics.updatePartitionStatsInAnalyzeTable.enabled")
       .doc("When this config is enabled, Spark will also update partition statistics in analyze " +
@@ -8697,6 +8709,8 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
     getConf(SQLConf.CBO_CHAR_PADDING_ESTIMATION_ENABLED)
 
   def cboUnionNdvEnabled: Boolean = getConf(SQLConf.CBO_UNION_NDV_ENABLED)
+
+  def cboJoinKeyOverlapEnabled: Boolean = getConf(SQLConf.CBO_JOIN_KEY_OVERLAP_ENABLED)
 
   def cboAggPerTableCapEnabled: Boolean = getConf(SQLConf.CBO_AGG_PER_TABLE_CAP_ENABLED)
 

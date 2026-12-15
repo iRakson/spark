@@ -26,6 +26,7 @@ import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeMap, Attri
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.logical.{ColumnStat, ExposesMetadataColumns, Histogram, HistogramBin, LeafNode, LogicalPlan, Statistics}
 import org.apache.spark.sql.catalyst.streaming.{StreamingSourceIdentifyingName, Unassigned}
+import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.ProvidesKeySketches
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.catalyst.util.{truncatedString, CharVarcharUtils}
 import org.apache.spark.sql.connector.catalog.{CatalogPlugin, FunctionCatalog, Identifier, SupportsMetadataColumns, Table, TableCapability, TableCatalog, V2TableUtil}
@@ -167,7 +168,8 @@ case class DataSourceV2ScanRelation(
     output: Seq[AttributeReference],
     keyGroupedPartitioning: Option[Seq[Expression]] = None,
     ordering: Option[Seq[SortOrder]] = None,
-    pushedFilters: Seq[Expression] = Seq.empty) extends LeafNode with NamedRelation {
+    pushedFilters: Seq[Expression] = Seq.empty)
+  extends LeafNode with NamedRelation with ProvidesKeySketches {
 
   // TODO: Override validConstraints to return ExpressionSet(pushedFilters) so that pushed
   // filters participate in constraint propagation (InferFiltersFromConstraints, PruneFilters).
@@ -185,6 +187,14 @@ case class DataSourceV2ScanRelation(
       AttributeSet(V2ExpressionUtils.resolveRefs[Attribute](
         s.filterAttributes.toImmutableArraySeq, this))
     case _ => AttributeSet.empty
+  }
+
+  override def keySketch(attributes: Seq[Attribute]): Option[Array[Byte]] = {
+    if (attributes.nonEmpty && attributes.forall(outputSet.contains)) {
+      V2KeyStatistics.keySketch(scan, attributes.map(_.name))
+    } else {
+      None
+    }
   }
 
   override def name: String = relation.name

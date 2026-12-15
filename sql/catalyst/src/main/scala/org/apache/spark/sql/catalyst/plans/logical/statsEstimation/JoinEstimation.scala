@@ -99,8 +99,11 @@ case class JoinEstimation(join: Join) extends Logging {
       val rightSideUniqueness = right.distinctKeys.exists(_.subsetOf(ExpressionSet(rightKeys)))
       val (perKeyRows, keyStatsAfterJoin) =
         computeCardinalityAndStats(joinKeyPairs, leftSideUniqueness, rightSideUniqueness)
-      val numInnerJoinedRows = columnGroupCardinality(leftKeys, rightKeys)
+      val byKeysOrGroups = columnGroupCardinality(leftKeys, rightKeys)
         .map(_.min(perKeyRows)).getOrElse(perKeyRows)
+      val numInnerJoinedRows = keyOverlapShare(leftKeys, rightKeys)
+        .map(share => ceil(BigDecimal(byKeysOrGroups) * BigDecimal(share)).max(1))
+        .getOrElse(byKeysOrGroups)
 
       // 2. Estimate the number of output rows
       val leftRows = leftStats.rowCount.get
@@ -259,6 +262,50 @@ case class JoinEstimation(join: Join) extends Logging {
       i += 1
     }
     (joinCard, AttributeMap(keyStatsAfterJoin))
+  }
+
+  /**
+   * The share of an equi-join's estimated rows that remains when not every key value of one
+   * table exists in the other. The estimate from distinct counts assumes that all key values
+   * of the side with fewer of them exist on the other side. That holds for a foreign key, and
+   * not for two unrelated tables. With V(L) and V(R) distinct key values in the two tables and
+   * C of them in both, the share is C / min(V(L), V(R)).
+   *
+   * V(L), V(R) and C come from sketches of the whole tables: filters and joins below are taken
+   * to keep the common and the other key values alike. The estimate itself stays with the
+   * distinct counts of the join's inputs, so a foreign-key join (share 1) is not changed.
+   *
+   * Every key pair of the same type is tried by itself, and all pairs together as a tuple when
+   * both tables have a sketch for that combination of columns. A row finds a partner only if
+   * every one of these holds, so the lowest share is used.
+   */
+  private def keyOverlapShare(
+      leftKeys: Seq[Expression],
+      rightKeys: Seq[Expression]): Option[Double] = {
+    if (!SQLConf.get.cboJoinKeyOverlapEnabled) return None
+    val pairs = leftKeys.zip(rightKeys).collect {
+      case (l: Attribute, r: Attribute) if l.dataType == r.dataType => (l, r)
+    }
+    def sketched(plan: LogicalPlan, keys: Seq[Attribute]): Option[Array[Byte]] = {
+      plan.collectLeaves().collectFirst {
+        case p: ProvidesKeySketches if keys.forall(p.outputSet.contains) => p
+      }.flatMap(_.keySketch(keys))
+    }
+    def shareBy(keys: Seq[(Attribute, Attribute)]): Option[Double] = {
+      for {
+        l <- sketched(join.left, keys.map(_._1))
+        r <- sketched(join.right, keys.map(_._2))
+        overlap <- KeySketches.overlap(l, r)
+      } yield math.min(1.0, overlap.common / math.min(overlap.left, overlap.right))
+    }
+    // A sketch of several columns is taken in one column order, which is not known here
+    val asTuple = if (pairs.size >= 2 && pairs.size <= 4 && pairs.size == leftKeys.size) {
+      pairs.permutations.flatMap(shareBy).take(1).toSeq
+    } else {
+      Nil
+    }
+    val shares = pairs.flatMap(pair => shareBy(Seq(pair))) ++ asTuple
+    if (shares.isEmpty) None else Some(shares.min)
   }
 
   /**

@@ -21,10 +21,13 @@ import java.sql.{Date, Timestamp}
 
 import scala.collection.mutable
 
+import org.apache.datasketches.theta.UpdateSketch
+
 import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeMap, AttributeReference, AttributeSet, EqualTo, Expression, LessThan, Literal, Not, Rand}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils._
+import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.ProvidesKeySketches
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DateType, TimestampType, _}
@@ -562,6 +565,84 @@ class JoinEstimationSuite extends StatsEstimationTestBase with SQLHelper {
     }
   }
 
+  test("join estimated from the key values the two tables have in common") {
+    def sketchOf(values: Iterable[String]): Array[Byte] = {
+      val sketch = UpdateSketch.builder().setLogNominalEntries(12).build()
+      values.foreach(sketch.update)
+      sketch.compact().toByteArray
+    }
+    def column(name: String, ndv: Int, dataType: DataType = IntegerType)
+      : (Attribute, ColumnStat) = (AttributeReference(name, dataType)(): Attribute) ->
+        ColumnStat(distinctCount = Some(ndv), min = Some(if (dataType == LongType) 0L else 0),
+          max = Some(if (dataType == LongType) 100000L else 100000), nullCount = Some(0),
+          avgLen = Some(4), maxLen = Some(4))
+    def rows(left: LogicalPlan, right: LogicalPlan, keys: (Int, Int)*): BigInt = {
+      val condition = keys.map { case (l, r) =>
+        EqualTo(left.output(l), right.output(r)): Expression
+      }.reduce(And(_, _))
+      Join(left, right, Inner, Some(condition), JoinHint.NONE).stats.rowCount.get
+    }
+    // customers 0..9999 with items 0..99 on the left; the right table varies
+    val left = SketchedTestPlan(Seq(column("l_cust", 10000), column("l_item", 100)), 100000,
+      Seq(Seq(0) -> sketchOf((0 until 10000).map(_.toString)),
+        Seq(0, 1) -> sketchOf((0 until 100000).map(i => s"${i % 10000}-${i % 100}"))))
+    def right(customers: scala.Range, pairs: Iterable[String], dataType: DataType = IntegerType)
+      : SketchedTestPlan = SketchedTestPlan(
+        Seq(column("r_cust", customers.size, dataType), column("r_item", 100)), 50000,
+        Seq(Seq(0) -> sketchOf(customers.map(_.toString)), Seq(0, 1) -> sketchOf(pairs)))
+    val contained = right(0 until 1000, Nil)
+    val half = right(5000 until 15000, Nil)
+    val disjoint = right(20000 until 30000, Nil)
+
+    // by distinct counts: 100000 * 50000 / max(V(l_cust), V(r_cust))
+    assert(rows(left, contained, 0 -> 0) == BigInt(500000))
+    assert(rows(left, half, 0 -> 0) == BigInt(500000))
+    withSQLConf(SQLConf.CBO_JOIN_KEY_OVERLAP_ENABLED.key -> "true") {
+      // every customer of the right table exists on the left: unchanged
+      assert(rows(left, contained, 0 -> 0) == BigInt(500000))
+      // half of them do: about half the rows, a little more as the bound is an upper one
+      val halfRows = rows(left, half, 0 -> 0)
+      assert(halfRows > 240000 && halfRows < 320000)
+      // none do: a few rows, never zero
+      val disjointRows = rows(left, disjoint, 0 -> 0)
+      assert(disjointRows > 0 && disjointRows < 20000)
+      // keys of different types have different sketches: unchanged
+      assert(rows(left, right(20000 until 30000, Nil, LongType), 0 -> 0) == BigInt(500000))
+      // a table without sketches: unchanged
+      val plain = StatsTestPlan(disjoint.output, 50000, disjoint.attributeStats)
+      assert(rows(left, plain, 0 -> 0) == BigInt(500000))
+      // two keys: the customers and the items are the same on both sides, but only 1000 of
+      // the left table's 10000 (customer, item) combinations are among the 50000 of the right
+      // table. Each has 10 rows on the left and one on the right: 10000 rows.
+      val pairs = (0 until 50000).map(i => if (i < 1000) s"${i % 10000}-${i % 100}" else s"x$i")
+      val unrelated = right(0 until 10000, pairs)
+      // a tenth of the 500000 rows by the distinct counts of one key
+      val byOneKey = rows(left, unrelated, 0 -> 0, 1 -> 1)
+      assert(byOneKey > 45000 && byOneKey < 70000)
+      // the key pairs in the other order find the same sketches
+      assert(rows(left, unrelated, 1 -> 1, 0 -> 0) == byOneKey)
+      // a tenth of the 100000 rows by the distinct counts of the combinations
+      withSQLConf(SQLConf.CBO_JOIN_COLUMN_GROUP_NDV_ENABLED.key -> "true") {
+        val byTuple = rows(left.copy(groups = Seq(Seq(0, 1) -> BigInt(10000))),
+          unrelated.copy(groups = Seq(Seq(0, 1) -> BigInt(50000))), 0 -> 0, 1 -> 1)
+        assert(byTuple > 9000 && byTuple < 14000)
+      }
+    }
+    withSQLConf(SQLConf.CBO_JOIN_KEY_OVERLAP_ENABLED.key -> "true") {
+      // a foreign key into a filtered dimension: the table has all 10000 customers, 100 are
+      // left after a filter. Every customer of the left table exists in the dimension, so the
+      // estimate stays 100000 * 100 / max(10000, 100)
+      val dimension = SketchedTestPlan(Seq(column("c_id", 10000), column("c_flag", 100)), 10000,
+        Seq(Seq(0) -> sketchOf((0 until 10000).map(_.toString))))
+      val filtered = Filter(EqualTo(dimension.output(1), Literal(7)), dimension)
+      assert(filtered.stats.rowCount.contains(BigInt(100)))
+      assert(rows(left, filtered, 0 -> 0) == BigInt(1000))
+    }
+    withSQLConf(SQLConf.CBO_JOIN_KEY_OVERLAP_ENABLED.key -> "false") {
+      assert(rows(left, disjoint, 0 -> 0) == BigInt(500000))
+    }
+  }
+
   test("test join keys of different types") {
     /** Columns in a table with only one row */
     def genColumnData: mutable.LinkedHashMap[Attribute, ColumnStat] = {
@@ -714,5 +795,22 @@ class JoinEstimationSuite extends StatsEstimationTestBase with SQLHelper {
     }
     // Off by default: the most selective single key.
     assert(joinRows(fact(factGroup), returns(returnsGroup)) == 1000)
+  }
+}
+
+/** A table with statistics and with sketches of some of its keys, by output column positions. */
+case class SketchedTestPlan(
+    columns: Seq[(Attribute, ColumnStat)],
+    rowCount: BigInt,
+    sketches: Seq[(Seq[Int], Array[Byte])],
+    groups: Seq[(Seq[Int], BigInt)] = Nil) extends LeafNode with ProvidesKeySketches {
+  override def output: Seq[Attribute] = columns.map(_._1)
+  def attributeStats: AttributeMap[ColumnStat] = AttributeMap(columns)
+  override def computeStats(): Statistics = Statistics(
+    sizeInBytes = Int.MaxValue, rowCount = Some(rowCount), attributeStats = attributeStats,
+    columnGroupNdv = groups.map { case (key, ndv) => AttributeSet(key.map(output)) -> ndv })
+  override def keySketch(attributes: Seq[Attribute]): Option[Array[Byte]] = {
+    val positions = attributes.map(a => output.indexWhere(_.exprId == a.exprId))
+    sketches.collectFirst { case (key, sketch) if key == positions => sketch }
   }
 }
