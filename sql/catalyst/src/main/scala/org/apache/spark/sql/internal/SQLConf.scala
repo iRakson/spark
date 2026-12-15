@@ -4473,6 +4473,17 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val CBO_AGG_PER_TABLE_CAP_ENABLED =
+    buildConf("spark.sql.cbo.aggPerTableCap.enabled")
+      .doc("When estimating the number of groups of an aggregate, bound the number of value " +
+        "combinations of the grouping columns that come from one table by that table's row " +
+        "count. Without it the distinct counts of all grouping columns are multiplied, so " +
+        "grouping by a key and attributes it determines (a customer's id, first and last " +
+        "name) is only bounded by the aggregate's input row count.")
+      .version("4.1.0")
+      .booleanConf
+      .createWithDefault(false)
+
   val UPDATE_PART_STATS_IN_ANALYZE_TABLE_ENABLED =
     buildConf("spark.sql.statistics.updatePartitionStatsInAnalyzeTable.enabled")
       .doc("When this config is enabled, Spark will also update partition statistics in analyze " +
@@ -8686,6 +8697,8 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
     getConf(SQLConf.CBO_CHAR_PADDING_ESTIMATION_ENABLED)
 
   def cboUnionNdvEnabled: Boolean = getConf(SQLConf.CBO_UNION_NDV_ENABLED)
+
+  def cboAggPerTableCapEnabled: Boolean = getConf(SQLConf.CBO_AGG_PER_TABLE_CAP_ENABLED)
 
   def cboJoinResidualSelectivityEnabled: Boolean =
     getConf(SQLConf.CBO_JOIN_RESIDUAL_SELECTIVITY_ENABLED)

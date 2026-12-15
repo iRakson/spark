@@ -18,7 +18,7 @@
 package org.apache.spark.sql.catalyst.plans.logical.statsEstimation
 
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeMap, AttributeSet}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Statistics}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, LeafNode, LogicalPlan, Project, Statistics}
 import org.apache.spark.sql.internal.SQLConf
 
 
@@ -63,6 +63,45 @@ object AggregateEstimation {
   }
 
   /**
+   * Output rows when the grouping columns of one table cannot have more value combinations
+   * than the table has rows. A table here is a relation with the filters and projections
+   * directly above it; its row count is the estimate after those filters. Joins above it only
+   * repeat or drop its rows. An outer join can add one all-null combination, hence the + 1.
+   * Grouping columns that no such table produces (outputs of an aggregate, a union, an expand)
+   * are multiplied in one by one as before.
+   */
+  private def perTableCappedRows(agg: Aggregate, childStats: Statistics): BigInt = {
+    def combinations(a: Attribute): BigInt = {
+      val s = childStats.attributeStats(a)
+      s.distinctCount.get + (if (s.nullCount.get > 0) 1 else 0)
+    }
+    val grouping = agg.groupingExpressions.map(_.asInstanceOf[Attribute])
+    val tables = scannedTables(agg.child)
+    val (rows, rest) = tables.foldLeft((BigInt(1), grouping)) {
+      case ((product, remaining), (output, tableRows)) =>
+        val (mine, others) = remaining.partition(output.contains)
+        val combined = mine.map(combinations).foldLeft(BigInt(1))(_ * _)
+        (product * tableRows.map(n => combined.min(n + 1)).getOrElse(combined), others)
+    }
+    rest.map(combinations).foldLeft(rows)(_ * _)
+  }
+
+  /** The relations under a plan, each with the filters and projections directly above it. */
+  private def scannedTables(plan: LogicalPlan): Seq[(AttributeSet, Option[BigInt])] = {
+    def isScan(p: LogicalPlan): Boolean = p match {
+      case _: LeafNode => true
+      case f: Filter => isScan(f.child)
+      case p: Project => isScan(p.child)
+      case _ => false
+    }
+    if (isScan(plan)) {
+      Seq((plan.outputSet, plan.stats.rowCount))
+    } else {
+      plan.children.flatMap(scannedTables)
+    }
+  }
+
+  /**
    * Estimate the number of output rows based on column stats of group-by columns, and propagate
    * column stats for aggregate expressions.
    */
@@ -89,6 +128,9 @@ object AggregateEstimation {
         })
       if (agg.groupingExpressions.size >= 2 && SQLConf.get.cboAggColumnGroupNdvEnabled) {
         columnGroupRows(agg, childStats).foreach(r => outputRows = outputRows.min(r))
+      }
+      if (agg.groupingExpressions.size >= 2 && SQLConf.get.cboAggPerTableCapEnabled) {
+        outputRows = outputRows.min(perTableCappedRows(agg, childStats))
       }
 
       outputRows = if (agg.groupingExpressions.isEmpty) {

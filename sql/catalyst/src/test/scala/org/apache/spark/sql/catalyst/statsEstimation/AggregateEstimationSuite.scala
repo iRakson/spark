@@ -17,9 +17,9 @@
 
 package org.apache.spark.sql.catalyst.statsEstimation
 
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap, AttributeSet, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap, AttributeSet, EqualTo, Literal}
 import org.apache.spark.sql.catalyst.expressions.aggregate.Count
-import org.apache.spark.sql.catalyst.plans.PlanTest
+import org.apache.spark.sql.catalyst.plans.{Inner, PlanTest}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils._
 import org.apache.spark.sql.internal.SQLConf
@@ -179,6 +179,42 @@ class AggregateEstimationSuite extends StatsEstimationTestBase with PlanTest {
       // Never raises the estimate.
       assert(agg(Seq(AttributeSet(Seq(cust, store)) -> BigInt(5000000))).stats.rowCount
         .contains(1000000))
+    }
+  }
+
+  test("grouping columns of one table are bounded by the table's rows") {
+    def stat(ndv: Int, nulls: Int = 0): ColumnStat = ColumnStat(distinctCount = Some(ndv),
+      min = Some(1), max = Some(ndv), nullCount = Some(nulls), avgLen = Some(4), maxLen = Some(4))
+    val (id, first, last) = (attr("c_id"), attr("c_first"), attr("c_last"))
+    val (fCust, fItem) = (attr("f_cust"), attr("f_item"))
+    val customer = StatsTestPlan(Seq(id, first, last), 1000,
+      AttributeMap(Seq(id -> stat(1000), first -> stat(500), last -> stat(800))))
+    val fact = StatsTestPlan(Seq(fCust, fItem), 100000,
+      AttributeMap(Seq(fCust -> stat(1000), fItem -> stat(2000))))
+    // 100,000 rows after the join
+    val joined = Join(fact, customer, Inner, Some(EqualTo(fCust, id)), JoinHint.NONE)
+    def rows(grouping: Attribute*): Option[BigInt] =
+      Aggregate(grouping, grouping, joined).stats.rowCount
+
+    // Off by default: 1000 * 500 * 800 combinations, bounded by the input rows only
+    assert(rows(id, first, last).contains(BigInt(100000)))
+    withSQLConf(SQLConf.CBO_AGG_PER_TABLE_CAP_ENABLED.key -> "true") {
+      // the customer table has 1000 rows (+ 1 for an all-null combination)
+      assert(rows(id, first, last).contains(BigInt(1001)))
+      // fewer combinations than rows: the product stays
+      val (a, b) = (attr("a"), attr("b"))
+      val small = StatsTestPlan(Seq(a, b), 1000, AttributeMap(Seq(a -> stat(5), b -> stat(4))))
+      assert(Aggregate(Seq(a, b), Seq(a, b), small).stats.rowCount.contains(BigInt(20)))
+      // columns of two tables: each table's bound, multiplied, at most the input rows
+      assert(rows(first, last, fItem).contains(BigInt(100000)))
+      assert(rows(first, last, fCust).contains(BigInt(100000)))
+      // a filter above the table lowers its bound
+      val filtered = Join(fact, Filter(EqualTo(first, Literal(3)), customer), Inner,
+        Some(EqualTo(fCust, id)), JoinHint.NONE)
+      assert(Aggregate(Seq(id, last), Seq(id, last), filtered).stats.rowCount
+        .contains(BigInt(3)))
+      // a single grouping column is not changed
+      assert(rows(first).contains(BigInt(500)))
     }
   }
 
