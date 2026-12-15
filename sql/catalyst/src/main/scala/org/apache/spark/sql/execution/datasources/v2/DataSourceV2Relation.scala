@@ -460,6 +460,7 @@ object DataSourceV2Relation {
     Statistics(
       sizeInBytes = v2Statistics.sizeInBytes().orElse(defaultSizeInBytes),
       rowCount = numRows,
-      attributeStats = AttributeMap(colStats))
+      attributeStats = AttributeMap(colStats),
+      columnGroupNdv = V2KeyStatistics.columnGroups(v2Statistics, output))
   }
 }
