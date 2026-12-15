@@ -4453,6 +4453,16 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val CBO_SEMI_JOIN_SELECTIVITY_ENABLED =
+    buildConf("spark.sql.cbo.semiJoinSelectivity.enabled")
+      .doc("Estimate the rows a left semi join keeps from the distinct counts of its join " +
+        "keys: the share of the left side's key values that the right side has. Without it a " +
+        "left semi join is estimated to keep every row of its left side. Left anti joins are " +
+        "not changed.")
+      .version("4.1.0")
+      .booleanConf
+      .createWithDefault(false)
+
   val UPDATE_PART_STATS_IN_ANALYZE_TABLE_ENABLED =
     buildConf("spark.sql.statistics.updatePartitionStatsInAnalyzeTable.enabled")
       .doc("When this config is enabled, Spark will also update partition statistics in analyze " +
@@ -8666,6 +8676,8 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
     getConf(SQLConf.CBO_CHAR_PADDING_ESTIMATION_ENABLED)
 
   def cboUnionNdvEnabled: Boolean = getConf(SQLConf.CBO_UNION_NDV_ENABLED)
+
+  def cboSemiJoinSelectivityEnabled: Boolean = getConf(SQLConf.CBO_SEMI_JOIN_SELECTIVITY_ENABLED)
 
   def cboSubqueryEqualitySelectivityEnabled: Boolean =
     getConf(SQLConf.CBO_SUBQUERY_EQUALITY_SELECTIVITY_ENABLED)

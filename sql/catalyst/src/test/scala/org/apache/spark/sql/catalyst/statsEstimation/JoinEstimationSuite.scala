@@ -21,7 +21,7 @@ import java.sql.{Date, Timestamp}
 
 import scala.collection.mutable
 
-import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeMap, AttributeReference, AttributeSet, EqualTo}
+import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeMap, AttributeReference, AttributeSet, EqualTo, Expression, LessThan}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils._
@@ -464,6 +464,57 @@ class JoinEstimationSuite extends StatsEstimationTestBase with SQLHelper {
         rowCount = Some(3),
         attributeStats = AttributeMap(Seq(nameToColInfo("key-1-2"), nameToColInfo("key-2-4"))))
       assert(join.stats == expectedStats)
+    }
+  }
+
+  test("left semi join by the distinct counts of its keys") {
+    def table(rows: Int, cols: (String, Int)*): StatsTestPlan = {
+      val stats = cols.map { case (name, ndv) =>
+        (AttributeReference(name, IntegerType)(): Attribute) -> ColumnStat(
+          distinctCount = Some(ndv), min = Some(1), max = Some(ndv), nullCount = Some(10),
+          avgLen = Some(4), maxLen = Some(4))
+      }
+      StatsTestPlan(outputList = stats.map(_._1), rowCount = rows,
+        attributeStats = AttributeMap(stats))
+    }
+    def semi(left: StatsTestPlan, right: StatsTestPlan, keys: (Int, Int)*): Join = {
+      val condition = keys.map { case (l, r) =>
+        EqualTo(left.output(l), right.output(r)): Expression
+      }.reduce(And(_, _))
+      Join(left, right, LeftSemi, Some(condition), JoinHint.NONE)
+    }
+    val fact = table(100000, "f_date" -> 2000, "f_item" -> 5000, "f_other" -> 50)
+    val dates = table(7, "d_date" -> 7, "d_x" -> 3)
+    val items = table(20000, "i_item" -> 20000)
+
+    withSQLConf(SQLConf.CBO_SEMI_JOIN_SELECTIVITY_ENABLED.key -> "true") {
+      // 7 of the 2000 dates
+      val join = semi(fact, dates, 0 -> 0)
+      assert(join.stats.rowCount.contains(BigInt(350)))
+      val key = join.stats.attributeStats(fact.output(0))
+      assert(key.distinctCount.contains(BigInt(7)) && key.nullCount.contains(BigInt(0)))
+      // the other columns are scaled with the rows
+      assert(join.stats.attributeStats(fact.output(2)).distinctCount.exists(_ <= 50))
+      assert(join.stats.attributeStats(fact.output(2)).nullCount.contains(BigInt(1)))
+      // the right side has every key value: all rows stay
+      assert(semi(fact, items, 1 -> 0).stats.rowCount.contains(BigInt(100000)))
+      // two key pairs: the most selective one
+      val both = table(7, "d_date" -> 7, "i_item" -> 7)
+      assert(semi(fact, both, 0 -> 0, 1 -> 1).stats.rowCount.contains(BigInt(140)))
+      // an empty right side keeps nothing
+      val empty = table(0, "d_date" -> 0)
+      assert(semi(fact, empty, 0 -> 0).stats.rowCount.contains(BigInt(0)))
+      // a left anti join is not changed
+      val anti = Join(fact, dates, LeftAnti,
+        Some(EqualTo(fact.output(0), dates.output(0))), JoinHint.NONE)
+      assert(anti.stats.rowCount.contains(BigInt(100000)))
+      // no equi-key: not changed
+      val nonEqui = Join(fact, dates, LeftSemi,
+        Some(LessThan(fact.output(0), dates.output(0))), JoinHint.NONE)
+      assert(nonEqui.stats.rowCount.contains(BigInt(100000)))
+    }
+    withSQLConf(SQLConf.CBO_SEMI_JOIN_SELECTIVITY_ENABLED.key -> "false") {
+      assert(semi(fact, dates, 0 -> 0).stats.rowCount.contains(BigInt(100000)))
     }
   }
 

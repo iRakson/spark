@@ -410,15 +410,68 @@ case class JoinEstimation(join: Join) extends Logging {
     // column stats. Now we just propagate the statistics from left side. We should do more
     // accurate estimation when advanced stats (e.g. histograms) are available.
     if (rowCountsExist(join.left)) {
-      val leftStats = join.left.stats
-      // Propagate the original column stats for cartesian product
-      val outputRows = leftStats.rowCount.get
-      Some(Statistics(
-        sizeInBytes = getOutputSize(join.output, outputRows, leftStats.attributeStats),
-        rowCount = Some(outputRows),
-        attributeStats = leftStats.attributeStats))
+      estimateLeftSemiJoinByKeys().orElse {
+        val leftStats = join.left.stats
+        // Propagate the original column stats for cartesian product
+        val outputRows = leftStats.rowCount.get
+        Some(Statistics(
+          sizeInBytes = getOutputSize(join.output, outputRows, leftStats.attributeStats),
+          rowCount = Some(outputRows),
+          attributeStats = leftStats.attributeStats))
+      }
     } else {
       None
     }
+  }
+
+  /**
+   * A left semi join keeps the left rows whose key the right side has. Per key pair the right
+   * side can match at most ndv(right key) of the left side's ndv(left key) values, so with
+   * evenly frequent values the join keeps at most ndv(right) / ndv(left) of the left rows. The
+   * most selective key pair is used, as for inner joins. A join condition beyond the equi-keys
+   * is not estimated.
+   */
+  private def estimateLeftSemiJoinByKeys(): Option[Statistics] = join match {
+    case ExtractEquiJoinKeys(LeftSemi, leftKeys, rightKeys, _, _, _, _, _)
+        if SQLConf.get.cboSemiJoinSelectivityEnabled && rowCountsExist(join.right) =>
+      val leftRows = leftStats.rowCount.get
+      val rightRows = rightStats.rowCount.get
+      // (left key, its distinct count, distinct count of the right key), at most the row counts
+      val keyNdvs = extractJoinKeysWithColStats(leftKeys, rightKeys).map { case (lk, rk) =>
+        (lk, leftStats.attributeStats(lk).distinctCount.get.min(leftRows),
+          rightStats.attributeStats(rk).distinctCount.get.min(rightRows))
+      }.filter(_._2 > 0)
+      if (keyNdvs.isEmpty) {
+        None
+      } else {
+        val selectivity = keyNdvs.map { case (_, leftNdv, rightNdv) =>
+          if (rightNdv >= leftNdv) BigDecimal(1) else BigDecimal(rightNdv) / BigDecimal(leftNdv)
+        }.min
+        val outputRows = ceil(BigDecimal(leftRows) * selectivity)
+        val keyNdvAfterJoin = keyNdvs.map { case (lk, leftNdv, rightNdv) =>
+          lk.exprId -> leftNdv.min(rightNdv).min(outputRows)
+        }.toMap
+        val attributeStats = if (outputRows == 0) {
+          AttributeMap[ColumnStat](Nil)
+        } else {
+          AttributeMap(leftStats.attributeStats.toSeq.map { case (attr, stat) =>
+            attr -> (keyNdvAfterJoin.get(attr.exprId) match {
+              case Some(ndv) =>
+                // a null key matches nothing
+                stat.copy(distinctCount = Some(ndv), nullCount = Some(0))
+              case None =>
+                stat.copy(
+                  distinctCount = updateNdv(leftRows, outputRows, stat.distinctCount,
+                    stat.distinctCount, independent = true),
+                  nullCount = updateStat(leftRows, outputRows, stat.nullCount, stat.nullCount))
+            })
+          })
+        }
+        Some(Statistics(
+          sizeInBytes = getOutputSize(join.output, outputRows, attributeStats),
+          rowCount = Some(outputRows),
+          attributeStats = attributeStats))
+      }
+    case _ => None
   }
 }
