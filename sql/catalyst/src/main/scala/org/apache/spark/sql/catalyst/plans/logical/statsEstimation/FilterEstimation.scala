@@ -239,6 +239,11 @@ case class FilterEstimation(plan: Filter) extends Logging with PredicateHelper {
       case d: DynamicPruningSubquery if SQLConf.get.cboDppSelectivityEnabled =>
         evaluateDynamicPruning(d, update)
 
+      case Equality(ar: Attribute, value) if isScalarSubqueryValue(value) =>
+        evaluateEqualityWithUnknownValue(ar, update)
+      case Equality(value, ar: Attribute) if isScalarSubqueryValue(value) =>
+        evaluateEqualityWithUnknownValue(ar, update)
+
       case _ =>
         // TODO: it's difficult to support string operators without advanced statistics.
         // Hence, these string operators Like(_, _) | Contains(_, _) | StartsWith(_, _)
@@ -358,6 +363,43 @@ case class FilterEstimation(plan: Filter) extends Logging with PredicateHelper {
         // type without min/max and advanced statistics like histogram.
         logDebug("[CBO] No range comparison statistics for String/Binary type " + attr)
         None
+    }
+  }
+
+  /**
+   * Whether the expression is a single value that is only known when the query runs: it
+   * contains an uncorrelated scalar subquery and references no column.
+   */
+  private def isScalarSubqueryValue(e: Expression): Boolean = {
+    SQLConf.get.cboSubqueryEqualitySelectivityEnabled && e.deterministic &&
+      e.references.isEmpty && e.exists(_.isInstanceOf[ScalarSubquery])
+  }
+
+  /**
+   * Returns a percentage of rows meeting an equality (=, <=>) expression that compares a column
+   * with a single value not known at planning time (a scalar subquery). The value is assumed to
+   * be one of the column's distinct values, each of them as frequent as the others.
+   *
+   * @param attr an Attribute (or a column)
+   * @param update a boolean flag to specify if we need to update ColumnStat of a given column
+   *               for subsequent conditions
+   * @return an optional double value to show the percentage of rows meeting a given condition
+   */
+  def evaluateEqualityWithUnknownValue(attr: Attribute, update: Boolean): Option[Double] = {
+    colStatsMap.get(attr).flatMap(_.distinctCount) match {
+      case None =>
+        logDebug("[CBO] No distinct count for " + attr)
+        None
+      case Some(ndv) if ndv <= 0 =>
+        Some(0.0)
+      case Some(ndv) =>
+        if (update) {
+          // The bounds stay: the value is not known
+          colStatsMap.update(attr,
+            colStatsMap(attr).copy(distinctCount = Some(1), nullCount = Some(0)))
+        }
+        // 1/ndv, as for an equality with a literal
+        Some(1.0 / ndv.toDouble)
     }
   }
 

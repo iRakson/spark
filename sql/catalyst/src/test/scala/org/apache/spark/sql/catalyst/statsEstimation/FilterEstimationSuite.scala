@@ -1060,6 +1060,31 @@ class FilterEstimationSuite extends StatsEstimationTestBase with PlanTest {
       attributeStats = AttributeMap(outList.map(a => a -> attributeMap(a))))
   }
 
+  test("equality with a scalar subquery selects one distinct value") {
+    val value = ScalarSubquery(
+      Project(Seq(Alias(Literal(3), "v")()), OneRowRelation()))
+    def rowsOf(condition: Expression): Option[BigInt] =
+      Filter(condition, childStatsTestPlan(Seq(attrInt, attrInt4), 10L)).stats.rowCount
+    withSQLConf(SQLConf.CBO_SUBQUERY_EQUALITY_SELECTIVITY_ENABLED.key -> "true") {
+      // cint has 10 distinct values in 10 rows
+      assert(rowsOf(EqualTo(attrInt, value)).contains(BigInt(1)))
+      assert(rowsOf(EqualTo(value, attrInt)).contains(BigInt(1)))
+      assert(rowsOf(EqualNullSafe(attrInt, value)).contains(BigInt(1)))
+      assert(rowsOf(EqualTo(attrInt, Add(value, Literal(1)))).contains(BigInt(1)))
+      // the column keeps its bounds and has one distinct value left
+      val stats = Filter(EqualTo(attrInt, value),
+        childStatsTestPlan(Seq(attrInt, attrString), 10L)).stats
+      assert(stats.attributeStats(attrInt) ==
+        colStatInt.copy(distinctCount = Some(1), nullCount = Some(0)))
+      // not an equality, or a value that depends on a column: unchanged
+      assert(rowsOf(GreaterThan(attrInt, value)).contains(BigInt(10)))
+      assert(rowsOf(EqualTo(attrInt, Add(value, attrInt4))).contains(BigInt(10)))
+    }
+    withSQLConf(SQLConf.CBO_SUBQUERY_EQUALITY_SELECTIVITY_ENABLED.key -> "false") {
+      assert(rowsOf(EqualTo(attrInt, value)).contains(BigInt(10)))
+    }
+  }
+
   private def validateEstimatedStats(
       filterNode: Filter,
       expectedColStats: Seq[(Attribute, ColumnStat)],
