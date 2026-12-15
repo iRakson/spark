@@ -4434,6 +4434,16 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val CBO_UNION_NDV_ENABLED =
+    buildConf("spark.sql.cbo.unionNdv.enabled")
+      .doc("Estimate the number of distinct values of a UNION's output columns from its " +
+        "children's. Without it a union has no distinct counts, so a join on its output is " +
+        "estimated as a cartesian product. Children whose value ranges overlap are assumed to " +
+        "share their values in the overlap; children with disjoint ranges add up.")
+      .version("4.1.0")
+      .booleanConf
+      .createWithDefault(false)
+
   val UPDATE_PART_STATS_IN_ANALYZE_TABLE_ENABLED =
     buildConf("spark.sql.statistics.updatePartitionStatsInAnalyzeTable.enabled")
       .doc("When this config is enabled, Spark will also update partition statistics in analyze " +
@@ -8645,6 +8655,8 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
 
   def cboCharPaddingEstimationEnabled: Boolean =
     getConf(SQLConf.CBO_CHAR_PADDING_ESTIMATION_ENABLED)
+
+  def cboUnionNdvEnabled: Boolean = getConf(SQLConf.CBO_UNION_NDV_ENABLED)
 
   def cadenceStatsColumns: Set[String] = getConf(SQLConf.CADENCE_STATS_COLUMNS)
     .split(",").map(_.trim.toLowerCase(java.util.Locale.ROOT)).filter(_.nonEmpty).toSet

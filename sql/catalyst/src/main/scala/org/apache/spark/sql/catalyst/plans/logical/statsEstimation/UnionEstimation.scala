@@ -17,9 +17,12 @@
 
 package org.apache.spark.sql.catalyst.plans.logical.statsEstimation
 
+import scala.util.Try
+
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeMap}
 import org.apache.spark.sql.catalyst.plans.logical.{ColumnStat, Statistics, Union}
 import org.apache.spark.sql.catalyst.types.PhysicalDataType
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 
 /**
@@ -47,10 +50,20 @@ object UnionEstimation {
     val outputRows = if (rowCountsExist(union.children: _*)) {
       Some(union.children.map(_.stats.rowCount.get).sum)
     } else None
+    val columnStats = AttributeMap(computeColumnStats(union, outputRows))
+    val attributeStats = if (SQLConf.get.cboUnionNdvEnabled) {
+      AttributeMap(columnStats.toSeq ++ computeDistinctCountStats(union, outputRows).map {
+        case (attr, stat) =>
+          attr -> columnStats.get(attr).map(_.copy(distinctCount = stat.distinctCount))
+            .getOrElse(stat)
+      })
+    } else {
+      columnStats
+    }
     Some(Statistics(
       sizeInBytes = sizeInBytes,
       rowCount = outputRows,
-      attributeStats = AttributeMap(computeColumnStats(union, outputRows))))
+      attributeStats = attributeStats))
   }
 
   /**
@@ -110,5 +123,67 @@ object UnionEstimation {
             ))
           } else None
       }
+  }
+
+  /**
+   * Distinct counts of the output columns for which every child has one. Two children with
+   * numeric value ranges are combined under a uniform spread of each child's values over its
+   * range: the values outside the common range add up, and inside it the two children share
+   * values, so the larger count stands. Disjoint ranges therefore add up, and equal ranges give
+   * the larger count. Without ranges (strings, or bounds not known) the children are assumed
+   * to share one domain. The result is at most the union's row count.
+   */
+  private def computeDistinctCountStats(
+      union: Union,
+      outputRows: Option[BigInt]): Seq[(Attribute, ColumnStat)] = {
+    val unionOutput = union.output
+    union.children.map(_.output).transpose.zipWithIndex.flatMap { case (attrs, outputIndex) =>
+      val stats = attrs.zipWithIndex.map { case (attr, childIndex) =>
+        attr -> union.children(childIndex).stats.attributeStats.get(attr)
+      }
+      if (stats.forall(_._2.exists(_.distinctCount.isDefined))) {
+        val combined = stats.map { case (attr, stat) =>
+          (stat.get.distinctCount.get.toDouble, valueRange(attr.dataType, stat.get))
+        }.reduceLeft(combineDistinctCounts)._1
+        val sum = stats.map(_._2.get.distinctCount.get).sum
+        val ndv = BigDecimal(math.ceil(combined)).toBigInt.min(sum)
+        val capped = outputRows.map(ndv.min).getOrElse(ndv)
+        Some(unionOutput(outputIndex) -> ColumnStat(distinctCount = Some(capped)))
+      } else {
+        None
+      }
+    }
+  }
+
+  private def valueRange(dt: DataType, stat: ColumnStat): Option[(Double, Double)] = {
+    if (isTypeSupported(dt) && stat.hasMinMaxStats) {
+      Try((toDouble(stat.min.get, dt), toDouble(stat.max.get, dt))).toOption
+        .filter { case (lo, hi) => !lo.isNaN && !hi.isNaN && lo <= hi }
+    } else {
+      None
+    }
+  }
+
+  private def combineDistinctCounts(
+      a: (Double, Option[(Double, Double)]),
+      b: (Double, Option[(Double, Double)])): (Double, Option[(Double, Double)]) = {
+    (a, b) match {
+      case ((ndvA, Some((loA, hiA))), (ndvB, Some((loB, hiB)))) =>
+        val lo = math.max(loA, loB)
+        val hi = math.min(hiA, hiB)
+        val range = Some((math.min(loA, loB), math.max(hiA, hiB)))
+        if (lo > hi) {
+          (ndvA + ndvB, range)
+        } else {
+          // The share of each child's values that falls into the common range
+          def shared(ndv: Double, from: Double, to: Double): Double =
+            if (to > from) ndv * (hi - lo) / (to - from) else ndv
+          val sharedA = shared(ndvA, loA, hiA)
+          val sharedB = shared(ndvB, loB, hiB)
+          ((ndvA - sharedA) + (ndvB - sharedB) + math.max(sharedA, sharedB), range)
+        }
+      case ((ndvA, _), (ndvB, _)) =>
+        (math.max(ndvA, ndvB), None)
+    }
   }
 }

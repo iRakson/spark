@@ -18,11 +18,13 @@
 package org.apache.spark.sql.catalyst.statsEstimation
 
 import org.apache.spark.sql.catalyst.expressions.{AttributeMap, AttributeReference}
+import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.plans.logical
 import org.apache.spark.sql.catalyst.plans.logical.{ColumnStat, Union}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 
-class UnionEstimationSuite extends StatsEstimationTestBase {
+class UnionEstimationSuite extends StatsEstimationTestBase with SQLHelper {
 
   test("test row size estimation") {
     val attrInt = AttributeReference("cint", IntegerType)()
@@ -363,5 +365,56 @@ class UnionEstimationSuite extends StatsEstimationTestBase {
       "hasCountStats should be true when both distinctCount and nullCount are defined")
     assert(keyStat.distinctCount === Some(15))
     assert(keyStat.nullCount === Some(3))
+  }
+
+  test("distinct counts of a union's columns") {
+    def child(rows: Int, stats: (AttributeReference, ColumnStat)*): StatsTestPlan = StatsTestPlan(
+      outputList = stats.map(_._1), rowCount = rows, attributeStats = AttributeMap(stats),
+      size = Some(BigInt(1024)))
+    def intStat(ndv: Int, min: Int, max: Int): ColumnStat = ColumnStat(
+      distinctCount = Some(ndv), min = Some(min), max = Some(max), nullCount = Some(0))
+    def ndvOf(children: StatsTestPlan*): Option[BigInt] = {
+      val union = Union(children)
+      union.stats.attributeStats.get(union.output.head).flatMap(_.distinctCount)
+    }
+    def attr(name: String = "c"): AttributeReference = AttributeReference(name, IntegerType)()
+
+    withSQLConf(SQLConf.CBO_UNION_NDV_ENABLED.key -> "true") {
+      // the same range: the children share their values
+      assert(ndvOf(child(5000, attr() -> intStat(1800, 1, 1800)),
+        child(3000, attr() -> intStat(1700, 1, 1800))).contains(BigInt(1800)))
+      // disjoint ranges add up
+      assert(ndvOf(child(5000, attr() -> intStat(100, 1, 100)),
+        child(3000, attr() -> intStat(50, 201, 250))).contains(BigInt(150)))
+      // half of the second child's range lies in the first child's: 100 + 50 outside
+      assert(ndvOf(child(5000, attr() -> intStat(100, 0, 100)),
+        child(3000, attr() -> intStat(100, 50, 150))).contains(BigInt(150)))
+      // three children, the result is at most the row count
+      assert(ndvOf(child(10, attr() -> intStat(10, 1, 10)),
+        child(10, attr() -> intStat(10, 11, 20)),
+        child(10, attr() -> intStat(10, 21, 30))).contains(BigInt(30)))
+      assert(ndvOf(child(3, attr() -> intStat(3, 1, 3)),
+        child(2, attr() -> intStat(2, 1, 3))).contains(BigInt(3)))
+      // no bounds (strings): one shared domain
+      val s1 = AttributeReference("s", StringType)()
+      val s2 = AttributeReference("s", StringType)()
+      assert(ndvOf(child(100, s1 -> ColumnStat(distinctCount = Some(40), nullCount = Some(0))),
+        child(100, s2 -> ColumnStat(distinctCount = Some(60), nullCount = Some(0))))
+        .contains(BigInt(60)))
+      // a child without a distinct count: none for the union
+      assert(ndvOf(child(100, attr() -> intStat(10, 1, 10)),
+        child(100, attr() -> ColumnStat(min = Some(1), max = Some(10), nullCount = Some(0))))
+        .isEmpty)
+      // null counts and bounds are still combined
+      val union = Union(Seq(child(5000, attr() -> intStat(100, 1, 100)),
+        child(3000, attr() -> intStat(50, 201, 250))))
+      assert(union.stats.attributeStats(union.output.head) ==
+        ColumnStat(distinctCount = Some(150), min = Some(1), max = Some(250), nullCount = Some(0)))
+    }
+    withSQLConf(SQLConf.CBO_UNION_NDV_ENABLED.key -> "false") {
+      // the default estimate: the larger of the children's counts
+      assert(ndvOf(child(5000, attr() -> intStat(100, 1, 100)),
+        child(3000, attr() -> intStat(50, 201, 250))).contains(BigInt(100)))
+    }
   }
 }
