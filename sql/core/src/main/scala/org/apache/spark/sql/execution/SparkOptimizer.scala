@@ -57,6 +57,8 @@ class SparkOptimizer(
     preOptimizationBatches,
     super.defaultBatches,
     Batch("Optimize Metadata Only Query", Once, OptimizeMetadataOnlyQuery(catalog)),
+    // After the subqueries have become joins, and before runtime filters are planned.
+    Batch("Rewrite Self Join Existence", Once, RewriteSelfJoinExistence),
     Batch("PartitionPruning", Once,
       PartitionPruning,
       // We can't run `OptimizeSubqueries` in this batch, as it will optimize the subqueries

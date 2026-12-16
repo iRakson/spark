@@ -7270,6 +7270,16 @@ object SQLConf {
     .booleanConf
     .createWithDefault(false)
 
+  val REWRITE_SELF_JOIN_EXISTENCE_ENABLED =
+    buildConf("spark.sql.optimizer.rewriteSelfJoinExistence.enabled")
+      .doc("When set to true, a self-join that only tests whether a key has two rows with " +
+        "different values of a column, on the right side of a left semi or left anti join, is " +
+        "replaced by an aggregate over one scan of the table that keeps the keys whose smallest " +
+        "and largest value differ.")
+      .version("4.1.2")
+      .booleanConf
+      .createWithDefault(false)
+
   val MERGE_SUBPLANS_BEFORE_SCAN_PUSH_DOWN_ENABLED =
     buildConf("spark.sql.optimizer.mergeSubplans.beforeScanPushDown.enabled")
       .doc("When set to true, subplans of a query that reads Data Source V2 tables are also " +
