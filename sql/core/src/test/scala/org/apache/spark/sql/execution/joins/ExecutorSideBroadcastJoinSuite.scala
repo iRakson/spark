@@ -22,7 +22,7 @@ import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.expressions.{DynamicPruningExpression, Literal}
 import org.apache.spark.sql.execution.{InSubqueryExec, SparkPlan, SubqueryBroadcastExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
-import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ExecutorBroadcastExchangeExec, ReusedExchangeExec, ShuffleBackedBroadcast, ShuffleExchangeExec}
+import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, BroadcastRelationInfo, ExecutorBroadcastExchangeExec, ReusedExchangeExec, ShuffleBackedBroadcast, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.metric.SQLShuffleWriteMetricsReporter
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
@@ -405,7 +405,8 @@ class ExecutorSideBroadcastJoinSuite
       assert(broadcast.isStoredLocally)
       assert(exchange.metrics("numOutputRows").value == 1500)
       assert(exchange.metrics("dataSize").value > 0)
-      assert(broadcast.relationInfo.relationClass == classOf[LongHashedRelation].getName)
+      // one relation per build partition
+      assert(broadcast.relationInfo.relationClass == classOf[PartitionedHashedRelation].getName)
       assert(!broadcast.relationInfo.keyIsUnique)
       // the driver never reads the relation
       broadcast.evictLocal()
@@ -416,6 +417,44 @@ class ExecutorSideBroadcastJoinSuite
       assert(broadcast.isStoredLocally)
       broadcast.destroy(blocking = true)
       assert(!broadcast.isStoredLocally)
+    }
+  }
+
+  test("build partitions: one relation, or one per partition built in parallel") {
+    def relationClass(df: DataFrame): String = {
+      df.collect()
+      executorExchanges(df).head.executeBroadcast[HashedRelation]()
+        .asInstanceOf[ShuffleBackedBroadcast[HashedRelation]].relationInfo.relationClass
+    }
+    def joins: Seq[DataFrame] = Seq(
+      // a long key, with duplicates and null keys
+      big.as("l").join(small.as("r"), $"l.k" === $"r.k"),
+      // a unique long key
+      big.as("l").join(smallUnique.as("r"), $"l.k" === $"r.k", "left_outer"),
+      // keys of two columns and of a string
+      big.as("l").join(small.as("r"), $"l.k" === $"r.k" && $"l.k2" === $"r.k2"),
+      big.as("l").join(small.as("r"), $"l.s" === $"r.s", "left_semi"),
+      big.as("l").join(small.as("r"), $"l.s" === $"r.s", "left_anti"))
+    val expected = withSQLConf(SQLConf.EXECUTOR_SIDE_BROADCAST_ENABLED.key -> "false") {
+      joins.map(_.collect().toSeq)
+    }
+    Seq("1" -> 1, "3" -> 2, "16" -> 4, "64" -> 64).foreach { case (partitions, threads) =>
+      withSQLConf((onExecutors ++ Seq(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.EXECUTOR_SIDE_BROADCAST_BUILD_PARTITIONS.key -> partitions,
+          SQLConf.EXECUTOR_SIDE_BROADCAST_BUILD_THREADS.key -> threads.toString)): _*) {
+        joins.zip(expected).foreach { case (df, rows) => checkAnswer(df, rows) }
+        val classes = joins.take(2).map(relationClass)
+        if (partitions == "1") {
+          assert(classes.forall(_ == classOf[LongHashedRelation].getName))
+        } else {
+          assert(classes.forall(_ == classOf[PartitionedHashedRelation].getName))
+        }
+        // unique in every partition means unique
+        val unique = executorExchanges(joins(1)).head
+        unique.executeBroadcast[HashedRelation]()
+        assert(BroadcastRelationInfo.of(unique.executeBroadcast[HashedRelation]()).keyIsUnique)
+      }
     }
   }
 

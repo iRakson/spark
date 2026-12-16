@@ -97,7 +97,8 @@ class ExecutorSideBroadcastClusterSuite extends QueryTest with SQLTestUtils
         assert(!broadcast.isStoredLocally)
         val built = holders(broadcast)
         assert(built >= 1 && built <= 2)
-        assert(broadcast.relationInfo.relationClass == classOf[LongHashedRelation].getName)
+        assert(
+          broadcast.relationInfo.relationClass == classOf[PartitionedHashedRelation].getName)
         assert(!broadcast.relationInfo.keyIsUnique)
 
         // a task on an executor reads values from the relation

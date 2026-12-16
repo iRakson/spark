@@ -31,6 +31,7 @@ import org.apache.spark._
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.LogKeys._
 import org.apache.spark.rdd.RDD
+import org.apache.spark.scheduler.ExecutorCacheTaskLocation
 import org.apache.spark.serializer.Serializer
 import org.apache.spark.shuffle.ShuffleHandle
 import org.apache.spark.shuffle.sort.SortShuffleManager
@@ -38,11 +39,11 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.optimizer.ExecutorSideBroadcast
 import org.apache.spark.sql.catalyst.plans.logical.Statistics
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
-import org.apache.spark.sql.catalyst.plans.physical.{BroadcastMode, BroadcastPartitioning, Partitioning, SinglePartition}
+import org.apache.spark.sql.catalyst.plans.physical.{BroadcastMode, BroadcastPartitioning, HashPartitioning, Partitioning, SinglePartition}
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.{SparkPlan, SQLExecution, UnsafeRowSerializer}
 import org.apache.spark.sql.execution.adaptive.{AQEShuffleReadExec, ShuffleQueryStageExec}
-import org.apache.spark.sql.execution.joins.{EmptyHashedRelation, HashedRelation, HashedRelationBroadcastMode}
+import org.apache.spark.sql.execution.joins.{EmptyHashedRelation, HashedRelation, HashedRelationBroadcastMode, PartitionedHashedRelation}
 import org.apache.spark.sql.execution.metric.{SQLMetrics, SQLShuffleWriteMetricsReporter}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.LongType
@@ -110,16 +111,24 @@ private[sql] class ShuffleDependentRDD[T: ClassTag](
  * its block manager under `BroadcastBlockId(id, "relation")` (counted as storage memory) and
  * removed with the broadcast. The driver only holds the shuffle's map statuses.
  *
+ * When the shuffle is partitioned by the key of a hash relation (`keyPartitioned`), the executor
+ * builds one relation per partition, `buildThreads` of them at a time, and the value is a
+ * [[PartitionedHashedRelation]]. Otherwise one thread builds one relation from all partitions.
+ *
  * RDDs whose tasks read the value must be wrapped with [[withDependency]].
  *
  * @param dependency the shuffle holding the rows, None when there are no rows
  * @param numRows number of rows in the shuffle
+ * @param rowBytes their size in bytes as unsafe rows
  */
 private[sql] class ShuffleBackedBroadcast[T: ClassTag](
     id: Long,
     @transient val dependency: Option[ShuffleDependency[Int, InternalRow, InternalRow]],
     mode: BroadcastMode,
-    numRows: Long) extends Broadcast[T](id) {
+    numRows: Long,
+    rowBytes: Long = 0L,
+    keyPartitioned: Boolean = false,
+    buildThreads: Int = 1) extends Broadcast[T](id) {
 
   private val shuffleHandle: Option[ShuffleHandle] = dependency.map(_.shuffleHandle)
   private val numPartitions: Int = dependency.map(_.partitioner.numPartitions).getOrElse(0)
@@ -183,26 +192,69 @@ private[sql] class ShuffleBackedBroadcast[T: ClassTag](
     value
   }
 
+  /** The rows of the partitions [`from`, `until`) of the shuffle, read for the task `context`. */
+  private def rows(
+      handle: ShuffleHandle,
+      from: Int,
+      until: Int,
+      context: TaskContext): Iterator[InternalRow] = {
+    val metrics = context.taskMetrics().createTempShuffleReadMetrics()
+    SparkEnv.get.shuffleManager
+      .getReader[Int, InternalRow](handle, from, until, context, metrics)
+      .read().map(_._2)
+  }
+
   private def build(): T = {
     val startNs = System.nanoTime()
-    val rows: Iterator[InternalRow] = shuffleHandle match {
-      case None => Iterator.empty
-      case Some(handle) =>
-        val context = TaskContext.get()
-        if (context == null) {
-          throw SparkException.internalError(
-            s"The executor-side broadcast $id can only be read by a task.", category = "BROADCAST")
+    val value = (shuffleHandle, mode) match {
+      case (None, _) => mode.transform(Iterator.empty, Some(numRows))
+      case (Some(handle), hashed: HashedRelationBroadcastMode)
+          if keyPartitioned && numPartitions > 1 =>
+        val context = taskContext()
+        val parts = ShuffleBackedBroadcast.inParallel(numPartitions, buildThreads, context) { p =>
+          hashed.transformPartition(
+            rows(handle, p, p + 1, context), numPartitions, numRows, rowBytes)
         }
-        val metrics = context.taskMetrics().createTempShuffleReadMetrics()
-        SparkEnv.get.shuffleManager
-          .getReader[Int, InternalRow](handle, 0, numPartitions, context, metrics)
-          .read().map(_._2)
+        new PartitionedHashedRelation(parts.toArray, hashed.key.map(_.dataType).toArray)
+      case (Some(handle), _) =>
+        mode.transform(rows(handle, 0, numPartitions, taskContext()), Some(numRows))
     }
-    val value = mode.transform(rows, Some(numRows)).asInstanceOf[T]
     logInfo(log"Built the relation of broadcast ${MDC(BROADCAST_ID, id)} from " +
       log"${MDC(NUM_ROWS, numRows)} rows in " +
       log"${MDC(TIME, Utils.getUsedTimeNs(startNs))}")
-    value
+    value.asInstanceOf[T]
+  }
+
+  private def taskContext(): TaskContext = {
+    val context = TaskContext.get()
+    if (context == null) {
+      throw SparkException.internalError(
+        s"The executor-side broadcast $id can only be read by a task.", category = "BROADCAST")
+    }
+    context
+  }
+
+  /**
+   * Makes every executor build the value, all at the same time, and returns the result of `f`
+   * on the value of one of them. The tasks that read the value afterwards find it built, instead
+   * of the first task of every executor building it while the other tasks of the executor wait.
+   * An executor that gets no task here, or joins later, builds the value when it first reads it.
+   */
+  def buildOnExecutors[U: ClassTag](sc: SparkContext)(f: T => U): U = {
+    val self = this
+    val env = SparkEnv.get
+    val executors = env.blockManager.master.getPeers(env.blockManager.blockManagerId)
+    // one task per executor, or one task in local mode
+    val tasks = if (executors.isEmpty) {
+      Seq((0, Seq.empty[String]))
+    } else {
+      executors.zipWithIndex.map { case (executor, i) =>
+        (i, Seq(ExecutorCacheTaskLocation(executor.host, executor.executorId).toString))
+      }
+    }
+    ShuffleBackedBroadcast.withDependency(sc.makeRDD(tasks), this)
+      .mapPartitions(_ => Iterator.single(f(self.value)))
+      .collect().head
   }
 
   /** Runs `f` on the value in a task on one executor and returns its result. */
@@ -237,6 +289,49 @@ private[sql] object ShuffleBackedBroadcast {
   private val cache = new MapMaker().weakValues().makeMap[String, AnyRef]()
   private val locks = new KeyLock[String]
 
+  // Threads that build the partitions of relations. They only run work handed to them by
+  // inParallel, which never waits for other work of this pool from inside it.
+  private lazy val buildPool = ThreadUtils.newDaemonCachedThreadPool(
+    "executor-broadcast-build", math.max(Runtime.getRuntime.availableProcessors(), 1))
+
+  /**
+   * `f(0)` to `f(n - 1)`, computed by `threads` threads at a time on behalf of the task
+   * `context`, which waits for them.
+   */
+  private def inParallel[U](n: Int, threads: Int, context: TaskContext)(f: Int => U): Seq[U] = {
+    val next = new java.util.concurrent.atomic.AtomicInteger(0)
+    val results = new java.util.concurrent.atomic.AtomicReferenceArray[AnyRef](n)
+    val workers = (0 until math.max(1, math.min(threads, n))).map { _ =>
+      buildPool.submit(new Callable[Unit] {
+        override def call(): Unit = {
+          // shuffle readers register listeners and metrics with the task
+          TaskContext.setTaskContext(context)
+          try {
+            var i = next.getAndIncrement()
+            while (i < n && !context.isInterrupted()) {
+              results.set(i, f(i).asInstanceOf[AnyRef])
+              i = next.getAndIncrement()
+            }
+          } finally {
+            TaskContext.unset()
+          }
+        }
+      })
+    }
+    try {
+      workers.foreach(_.get())
+    } catch {
+      case e: ExecutionException =>
+        workers.foreach(_.cancel(true))
+        throw e.getCause
+      case e: Throwable =>
+        workers.foreach(_.cancel(true))
+        throw e
+    }
+    context.killTaskIfInterrupted()
+    (0 until n).map(results.get(_).asInstanceOf[U])
+  }
+
   /** `rdd`, depending on the shuffle of `broadcast` when it is an executor-side broadcast. */
   def withDependency[T: ClassTag](rdd: RDD[T], broadcast: Broadcast[_]): RDD[T] = broadcast match {
     case s: ShuffleBackedBroadcast[_] if s.dependency.isDefined =>
@@ -267,7 +362,7 @@ case class ExecutorBroadcastExchangeExec(
     "rowDataSize" -> SQLMetrics.createSizeMetric(sparkContext, "row data size"),
     "numOutputRows" -> SQLMetrics.createMetric(sparkContext, "number of output rows"),
     "shuffleTime" -> SQLMetrics.createTimingMetric(sparkContext, "time to write the shuffle"),
-    "buildTime" -> SQLMetrics.createTimingMetric(sparkContext, "time to build on one executor")
+    "buildTime" -> SQLMetrics.createTimingMetric(sparkContext, "time to build on the executors")
   ) ++ writeMetrics
 
   override def nodeName: String = "ExecutorBroadcastExchange"
@@ -334,12 +429,38 @@ case class ExecutorBroadcastExchangeExec(
           val serializer: Serializer =
             new UnsafeRowSerializer(child.output.size, longMetric("rowDataSize"))
           val dependency = ShuffleExchangeExec.prepareShuffleDependency(
-            rdd, child.output, SinglePartition, serializer, writeMetrics)
+            rdd, child.output, buildPartitioning, serializer, writeMetrics)
           ThreadUtils.awaitResult(sparkContext.submitMapStage(dependency), Duration.Inf)
           (Some(dependency),
             metrics(SQLShuffleWriteMetricsReporter.SHUFFLE_RECORDS_WRITTEN).value,
             metrics("rowDataSize").value)
         }
+    }
+  }
+
+  /**
+   * How the rows are written when this exchange writes them: by the partition of their key in a
+   * [[PartitionedHashedRelation]], so that an executor builds the partitions in parallel.
+   */
+  private lazy val buildPartitioning: Partitioning = {
+    val numPartitions = conf.getConf(SQLConf.EXECUTOR_SIDE_BROADCAST_BUILD_PARTITIONS)
+    mode match {
+      case HashedRelationBroadcastMode(key, false) if numPartitions > 1 =>
+        // its partition ids are those of PartitionedHashedRelation.partitionId
+        HashPartitioning(key, numPartitions)
+      case _ => SinglePartition
+    }
+  }
+
+  /** How many threads of an executor build the partitions at a time: its cores by default. */
+  private def buildThreads: Int = {
+    conf.getConf(SQLConf.EXECUTOR_SIDE_BROADCAST_BUILD_THREADS).getOrElse {
+      val sc = sparkContext
+      sc.conf.getOption("spark.executor.cores").map(_.toInt).getOrElse {
+        val executors = SparkEnv.get.blockManager.master
+          .getPeers(SparkEnv.get.blockManager.blockManagerId).size
+        math.max(1, sc.defaultParallelism / math.max(1, executors))
+      }
     }
   }
 
@@ -369,10 +490,12 @@ case class ExecutorBroadcastExchangeExec(
             maxBytes, expectedBytes)
         }
 
+        val keyPartitioned = existingShuffle.isEmpty && buildPartitioning != SinglePartition
         val broadcasted = new ShuffleBackedBroadcast[Any](
-          SparkEnv.get.broadcastManager.newBroadcastId(), dependency, mode, numRows)
+          SparkEnv.get.broadcastManager.newBroadcastId(), dependency, mode, numRows, rowBytes,
+          keyPartitioned, buildThreads)
         sparkContext.cleaner.foreach(_.registerBroadcastForCleanup(broadcasted))
-        val info = broadcasted.runOnExecutor(sparkContext) { relation =>
+        val info = broadcasted.buildOnExecutors(sparkContext) { relation =>
           BroadcastRelationInfo.of(relation.asInstanceOf[HashedRelation])
         }
         broadcasted.setRelationInfo(info)

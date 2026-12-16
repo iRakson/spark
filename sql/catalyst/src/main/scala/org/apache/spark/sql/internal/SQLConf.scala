@@ -2158,6 +2158,26 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val EXECUTOR_SIDE_BROADCAST_BUILD_PARTITIONS =
+    buildConf("spark.sql.execution.executorSideBroadcast.buildPartitions")
+      .doc("The number of hash partitions the build side of an executor-side broadcast is " +
+        "written in. Every executor builds one hash relation per partition, several at a time " +
+        "(executorSideBroadcast.buildThreads), and a lookup goes to the partition of its key. " +
+        "With 1 the relation is built by one thread.")
+      .version("4.1.2")
+      .intConf
+      .checkValue(_ > 0, "The number of build partitions must be positive.")
+      .createWithDefault(16)
+
+  val EXECUTOR_SIDE_BROADCAST_BUILD_THREADS =
+    buildConf("spark.sql.execution.executorSideBroadcast.buildThreads")
+      .doc("How many threads of an executor build the partitions of an executor-side " +
+        "broadcast at a time. By default the number of cores of an executor.")
+      .version("4.1.2")
+      .intConf
+      .checkValue(_ > 0, "The number of build threads must be positive.")
+      .createOptional
+
   val INTERRUPT_ON_CANCEL = buildConf("spark.sql.execution.interruptOnCancel")
     .doc("When true, all running tasks will be interrupted if one cancels a query.")
     .version("4.0.0")

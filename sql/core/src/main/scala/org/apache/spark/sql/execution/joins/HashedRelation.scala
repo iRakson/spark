@@ -27,11 +27,12 @@ import org.apache.spark.internal.config.{BUFFER_PAGESIZE, MEMORY_OFFHEAP_ENABLED
 import org.apache.spark.memory._
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.plans.physical.BroadcastMode
+import org.apache.spark.sql.catalyst.plans.physical.{BroadcastMode, HashPartitioning}
 import org.apache.spark.sql.errors.QueryExecutionErrors
-import org.apache.spark.sql.types.LongType
+import org.apache.spark.sql.types.{DataType, LongType}
 import org.apache.spark.unsafe.Platform
 import org.apache.spark.unsafe.array.LongArray
+import org.apache.spark.unsafe.hash.Murmur3_x86_32
 import org.apache.spark.unsafe.map.BytesToBytesMap
 import org.apache.spark.unsafe.memory.MemoryBlock
 import org.apache.spark.util.{KnownSizeEstimation, Utils}
@@ -140,7 +141,8 @@ private[execution] object HashedRelation {
       taskMemoryManager: TaskMemoryManager = null,
       isNullAware: Boolean = false,
       allowsNullKey: Boolean = false,
-      ignoresDuplicatedKey: Boolean = false): HashedRelation = {
+      ignoresDuplicatedKey: Boolean = false,
+      maxPageSizeBytes: Long = Long.MaxValue): HashedRelation = {
     val mm = Option(taskMemoryManager).getOrElse {
       new TaskMemoryManager(
         new UnifiedMemoryManager(
@@ -158,7 +160,7 @@ private[execution] object HashedRelation {
       LongHashedRelation(input, key, sizeEstimate, mm, isNullAware, ignoresDuplicatedKey)
     } else {
       UnsafeHashedRelation(input, key, sizeEstimate, mm, isNullAware, allowsNullKey,
-        ignoresDuplicatedKey)
+        ignoresDuplicatedKey, maxPageSizeBytes)
     }
   }
 }
@@ -477,12 +479,15 @@ private[joins] object UnsafeHashedRelation {
       taskMemoryManager: TaskMemoryManager,
       isNullAware: Boolean = false,
       allowsNullKey: Boolean = false,
-      ignoresDuplicatedKey: Boolean = false): HashedRelation = {
+      ignoresDuplicatedKey: Boolean = false,
+      maxPageSizeBytes: Long = Long.MaxValue): HashedRelation = {
     require(!(isNullAware && allowsNullKey),
       "isNullAware and allowsNullKey cannot be enabled at same time")
 
-    val pageSizeBytes = Option(SparkEnv.get).map(_.memoryManager.pageSizeBytes)
-      .getOrElse(new SparkConf().get(BUFFER_PAGESIZE).getOrElse(16L * 1024 * 1024))
+    // The map takes whole pages: a relation known to be small asks for smaller ones.
+    val pageSizeBytes = math.min(maxPageSizeBytes,
+      Option(SparkEnv.get).map(_.memoryManager.pageSizeBytes)
+        .getOrElse(new SparkConf().get(BUFFER_PAGESIZE).getOrElse(16L * 1024 * 1024)))
     val binaryMap = new BytesToBytesMap(
       taskMemoryManager,
       // Only 70% of the slots can be used before growing, more capacity help to reduce collision
@@ -1152,6 +1157,69 @@ private[joins] object LongHashedRelation {
 }
 
 /**
+ * A hashed relation made of several, each holding the keys of one hash partition (see
+ * [[PartitionedHashedRelation.partitionId]]). An executor-side broadcast is built this way so
+ * that the partitions are built by several threads at once; a lookup goes to the partition of
+ * its key.
+ *
+ * @param parts the relation of every partition, built from the rows whose key is in it
+ * @param keyTypes the types of the key's columns
+ */
+private[execution] class PartitionedHashedRelation(
+    parts: Array[HashedRelation],
+    keyTypes: Array[DataType]) extends HashedRelation {
+
+  private val numPartitions = parts.length
+
+  // Not thread safe: every read-only copy has its own.
+  private lazy val partitionOfRow: UnsafeProjection = UnsafeProjection.create(
+    PartitionedHashedRelation.partitionId(keyTypes.toSeq.zipWithIndex.map { case (dataType, i) =>
+      BoundReference(i, dataType, nullable = true)
+    }, numPartitions) :: Nil)
+
+  private def part(key: InternalRow): HashedRelation = parts(partitionOfRow(key).getInt(0))
+
+  private def part(key: Long): HashedRelation =
+    parts(PartitionedHashedRelation.partitionOf(key, numPartitions))
+
+  override def get(key: InternalRow): Iterator[InternalRow] = part(key).get(key)
+
+  override def get(key: Long): Iterator[InternalRow] = part(key).get(key)
+
+  override def getValue(key: InternalRow): InternalRow = part(key).getValue(key)
+
+  override def getValue(key: Long): InternalRow = part(key).getValue(key)
+
+  // A key is in one partition only.
+  override def keyIsUnique: Boolean = parts.forall(_.keyIsUnique)
+
+  override def keys(): Iterator[InternalRow] = parts.iterator.flatMap(_.keys())
+
+  override def asReadOnlyCopy(): PartitionedHashedRelation =
+    new PartitionedHashedRelation(parts.map(_.asReadOnlyCopy()), keyTypes)
+
+  override def close(): Unit = parts.foreach(_.close())
+
+  override def estimatedSize: Long = parts.map(_.estimatedSize).sum
+}
+
+private[execution] object PartitionedHashedRelation {
+
+  /**
+   * The partition of a row with the key `key` among `numPartitions`, as an expression: the one
+   * a shuffle with `HashPartitioning(key, numPartitions)` writes the row to.
+   */
+  def partitionId(key: Seq[Expression], numPartitions: Int): Expression =
+    HashPartitioning(key, numPartitions).partitionIdExpression
+
+  /** The same for a key of one long column that is not null. */
+  def partitionOf(key: Long, numPartitions: Int): Int = {
+    val remainder = Murmur3_x86_32.hashLong(key, 42) % numPartitions
+    if (remainder < 0) remainder + numPartitions else remainder
+  }
+}
+
+/**
  * A special HashedRelation indicating that it's built from a empty input:Iterator[InternalRow].
  * get & getValue will return null just like
  * empty LongHashedRelation or empty UnsafeHashedRelation does.
@@ -1221,6 +1289,22 @@ case class HashedRelationBroadcastMode(key: Seq[Expression], isNullAware: Boolea
       case None =>
         HashedRelation(rows, key, isNullAware = isNullAware)
     }
+  }
+
+  /**
+   * The relation of one of `numPartitions` hash partitions of `numRows` rows that take
+   * `rowBytes` bytes in all. Its memory pages are sized for its share of the rows: with the
+   * usual page size every partition would take 64 MB at least.
+   */
+  def transformPartition(
+      rows: Iterator[InternalRow],
+      numPartitions: Int,
+      numRows: Long,
+      rowBytes: Long): HashedRelation = {
+    val expectedBytes = rowBytes / numPartitions
+    val pageSize = math.max(1L << 20, java.lang.Long.highestOneBit(math.max(expectedBytes / 4, 1L)))
+    HashedRelation(rows, key, (numRows / numPartitions + 1).toInt, isNullAware = isNullAware,
+      maxPageSizeBytes = pageSize)
   }
 
   override lazy val canonicalized: HashedRelationBroadcastMode = {
