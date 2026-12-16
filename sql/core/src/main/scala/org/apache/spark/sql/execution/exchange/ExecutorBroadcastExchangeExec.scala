@@ -143,7 +143,7 @@ private[sql] class ShuffleBackedBroadcast[T: ClassTag](
 
   override protected def getValue(): T = {
     val cached = ShuffleBackedBroadcast.cache.get(cacheKey)
-    if (cached != null) {
+    val value = if (cached != null) {
       cached.asInstanceOf[T]
     } else {
       ShuffleBackedBroadcast.locks.withLock(cacheKey) {
@@ -151,6 +151,11 @@ private[sql] class ShuffleBackedBroadcast[T: ClassTag](
         if (again != null) again.asInstanceOf[T] else readOrBuild()
       }
     }
+    // Tasks work on read-only copies. When the block manager could not keep the relation, or
+    // dropped it for another one, nothing else refers to it: the task holds on to it, so that
+    // the tasks of a stage do not each build it again after a garbage collection.
+    Option(TaskContext.get()).foreach(_.addTaskCompletionListener[Unit](_ => value.hashCode()))
+    value
   }
 
   private def readOrBuild(): T = {
