@@ -7270,6 +7270,16 @@ object SQLConf {
     .booleanConf
     .createWithDefault(false)
 
+  val MERGE_SUBPLANS_BEFORE_SCAN_PUSH_DOWN_ENABLED =
+    buildConf("spark.sql.optimizer.mergeSubplans.beforeScanPushDown.enabled")
+      .doc("When set to true, subplans of a query that reads Data Source V2 tables are also " +
+        "merged before filters and columns are pushed into the scans of the tables. Scans " +
+        "built with different filters or columns are different, and subplans that differ in " +
+        "these are otherwise not merged for such tables.")
+      .version("4.1.2")
+      .booleanConf
+      .createWithDefault(false)
+
   val MERGE_SUBPLANS_FILTER_PROPAGATION_THROUGH_JOIN_ENABLED =
     buildConf("spark.sql.optimizer.mergeSubplans.filterPropagation.throughJoin.enabled")
       .doc("When set to true, filter attributes can propagate through Join nodes during subplan " +
