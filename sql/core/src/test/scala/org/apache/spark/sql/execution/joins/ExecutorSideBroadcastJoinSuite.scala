@@ -281,11 +281,11 @@ class ExecutorSideBroadcastJoinSuite
       assert(df.collect().length == 5000)
       assert(broadcastJoins(df).isEmpty)
 
-      // a hint is followed and the build side is then refused at run time
+      // a hinted build side too large for the executors is broadcast by the driver, as it is
+      // without executor-side broadcast
       val hinted = l.join(broadcast(r), $"l.k" === $"r.k")
-      val e = intercept[Exception](hinted.collect())
-      assert(e.getMessage.contains("Cannot broadcast the table that is larger than") ||
-        Option(e.getCause).exists(_.getMessage.contains("Cannot broadcast the table")), e)
+      assert(hinted.collect().length == 5000)
+      assert(executorExchanges(hinted).isEmpty && driverExchanges(hinted).nonEmpty)
     }
   }
 

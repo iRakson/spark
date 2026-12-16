@@ -434,8 +434,12 @@ object ExecutorBroadcastExchangeExec {
     // A null-aware anti join inspects the relation on the driver.
     case HashedRelationBroadcastMode(_, false)
         if conf.getConf(SQLConf.EXECUTOR_SIDE_BROADCAST_ENABLED) =>
-      !child.logicalLink.exists(_.isStreaming) &&
-        estimatedSize(child).exists(_ > ExecutorSideBroadcast.minSize(conf))
+      // A build side too large for the executors keeps the driver-side broadcast and its
+      // limits, as before: this is a hinted broadcast, join selection would not have chosen it.
+      !child.logicalLink.exists(_.isStreaming) && estimatedSize(child).exists { size =>
+        size > ExecutorSideBroadcast.minSize(conf) &&
+          size <= ExecutorSideBroadcast.maxRelationSize(conf)
+      }
     case _ => false
   }
 
